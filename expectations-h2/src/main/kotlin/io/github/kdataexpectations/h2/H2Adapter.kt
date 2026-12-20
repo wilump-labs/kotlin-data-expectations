@@ -29,13 +29,22 @@ class H2Adapter(
         remainingTimeout: () -> Int,
     ): () -> Unit {
         val cleanupTimeout = request.budget.statementTimeout.seconds.coerceAtLeast(1).toInt()
-        val originalTimezone = connection.createStatement().use { statement ->
-            statement.queryTimeout = remainingTimeout()
+        val (originalTimezone, originalTimeoutMillis) = connection.createStatement().use { statement ->
+            // H2's Statement.setQueryTimeout changes the connection-wide setting.
+            remainingTimeout()
             statement.executeQuery(
-                "SELECT SETTING_VALUE FROM INFORMATION_SCHEMA.SETTINGS WHERE SETTING_NAME = 'TIME ZONE'"
+                "SELECT SETTING_NAME, SETTING_VALUE FROM INFORMATION_SCHEMA.SETTINGS " +
+                    "WHERE SETTING_NAME IN ('TIME ZONE', 'QUERY_TIMEOUT')"
             ).use { result ->
-                if (!result.next()) throw ValidationException("CONNECTION_ERROR", "Cannot resolve H2 session timezone")
-                result.getString(1)
+                val settings = buildMap {
+                    while (result.next()) put(result.getString(1), result.getString(2))
+                }
+                val timezone = settings["TIME ZONE"]
+                val timeout = settings["QUERY_TIMEOUT"]?.toIntOrNull()
+                if (timezone == null || timeout == null || timeout < 0) {
+                    throw ValidationException("CONNECTION_ERROR", "Cannot resolve H2 session settings")
+                }
+                timezone to timeout
             }
         }
         setTimeZone(connection, "UTC", remainingTimeout())
@@ -56,7 +65,10 @@ class H2Adapter(
         }
         remainingTimeout()
         connection.autoCommit = false
-        return { setTimeZone(connection, originalTimezone, cleanupTimeout) }
+        return {
+            setTimeZone(connection, originalTimezone, cleanupTimeout)
+            restoreQueryTimeout(connection, originalTimeoutMillis)
+        }
     }
 
     override fun verifySnapshotRelation(connection: Connection, relation: RelationRef, timeout: Int) {
@@ -111,6 +123,18 @@ class H2Adapter(
             statement.queryTimeout = timeout
             statement.setString(1, timezone)
             statement.execute()
+        }
+    }
+
+    private fun restoreQueryTimeout(connection: Connection, millis: Int) {
+        val seconds = ((millis.toLong() + 999) / 1000).coerceAtMost(Int.MAX_VALUE / 1000L).toInt()
+        connection.prepareStatement("SET QUERY_TIMEOUT ?").use { statement ->
+            // Refresh the driver's cached JDBC timeout, then restore the exact native value.
+            statement.queryTimeout = seconds
+            if (millis != seconds * 1000) {
+                statement.setInt(1, millis)
+                statement.execute()
+            }
         }
     }
 

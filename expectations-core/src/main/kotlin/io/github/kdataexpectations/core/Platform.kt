@@ -59,6 +59,19 @@ interface RunContext : AutoCloseable {
     fun start(query: CompiledPlan, budget: RemainingBudget): ExecutionHandle
 }
 
+/** Optional optimization for adjacent, independent scalar rules over one pinned snapshot. */
+interface SnapshotBatchRunContext : RunContext {
+    /** Returns null when any operation in the batch requires separate execution. */
+    fun compileBatch(operations: List<PlanOperation>): CompiledBatch?
+
+    companion object {
+        const val MAX_OPERATIONS = 16
+    }
+}
+
+/** For each operation, maps result column labels to the labels of its standalone query. */
+data class CompiledBatch(val query: CompiledPlan, val resultColumns: List<Map<String, String>>)
+
 interface ExecutionHandle : AutoCloseable {
     val executionId: String
     fun awaitOutcome(budget: RemainingBudget): QueryResult
@@ -78,6 +91,11 @@ interface RuleProvider {
 
     fun evaluateOperations(rule: RuleSpec, results: List<QueryResult>): RuleOutcome =
         evaluate(rule, results.single())
+}
+
+interface SnapshotBatchRuleProvider : RuleProvider {
+    /** Supplies the same scalar operation as standalone planning, without side effects. */
+    fun batchOperation(rule: RuleSpec, request: ExecutionRequest): PlanOperation?
 }
 
 class DataSourceRegistry private constructor(private val sources: Map<String, DataPlatformAdapter>) {

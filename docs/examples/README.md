@@ -1,8 +1,8 @@
-# Kotlin Data Expectations 사용 가이드 (v0.1)
+# Kotlin Data Expectations 사용 가이드 (v0.2)
 
 Kotlin/JVM 애플리케이션에서 데이터 품질 조건을 YAML 또는 Kotlin 모델로 정의하고, 등록된 데이터 소스에 SQL로 검증을 실행한다. 전체 데이터 대신 SQL이 집계한 검사 결과를 받아 `ValidationReport`를 반환한다.
 
-현재 어댑터는 MySQL 8.0/8.4 및 H2 2.x이다. H2 2.3.232와 MySQL 8.0.43/8.4.4가 프로젝트의 실제 엔진 검증 대상이다. 다른 플랫폼은 향후 지원 대상이며 v0.1에는 포함되지 않는다.
+H2 2.3.232, MySQL 8.0.43/8.4.4, Trino 477과 Iceberg REST 1.10.0이 프로젝트의 실제 검증 대상이다. Trino는 SQL 실행 엔진이고 Iceberg는 테이블 형식이다. BigQuery는 v0.3 계획에 속한다.
 
 ## 1. 빠르게 실행하기
 
@@ -37,9 +37,11 @@ docker compose -f examples/demo-app/compose.yaml down
 
 H2 예제를 MySQL에 적용할 때는 `schema: analytics`를 `schema: expectations_demo`로 변경하고 SQL 본문의 스키마, `effectiveTarget`, `platform: mysql`도 함께 변경한다. DB에 맞는 SQL과 타입을 사용해야 한다.
 
+Trino 예제는 Docker Compose로 Trino 477, Iceberg REST 1.10.0, S3 호환 SeaweedFS 4.05를 실행한다. 별도 쓰기 계정이 dummy Iceberg 테이블을 만들고, 읽기 계정이 snapshot suite와 파라미터가 있는 statement suite를 검증한다. 정상 `valid`는 모든 검사 PASS, `invalid`는 범위·rolling·native 실패 SELECT 검사에서 각각 한 건의 위반을 반환한다. [Compose 및 실행 명령](../../examples/trino-iceberg/README.md) · [실행 YAML](../../examples/trino-iceberg/src/main/resources/expectations.yaml)
+
 ## 2. 의존성 및 Kotlin API
 
-Maven 좌표의 버전은 현재 프로젝트의 `0.1.0`이다. 로컬에서 개발한 라이브러리를 사용하려면 아래 명령으로 Maven Local에 발행하고 소비 프로젝트에 `mavenLocal()` 저장소를 등록한다.
+Maven 좌표의 버전은 현재 프로젝트의 `0.2.0`이다. 로컬에서 개발한 라이브러리를 사용하려면 아래 명령으로 Maven Local에 발행하고 소비 프로젝트에 `mavenLocal()` 저장소를 등록한다.
 
 ```bash
 ./gradlew publishToMavenLocal
@@ -47,14 +49,14 @@ Maven 좌표의 버전은 현재 프로젝트의 `0.1.0`이다. 로컬에서 개
 
 ```kotlin
 dependencies {
-    implementation("io.github.kdataexpectations:expectations-core:0.1.0")
-    implementation("io.github.kdataexpectations:expectations-sql:0.1.0")
-    implementation("io.github.kdataexpectations:expectations-yaml:0.1.0")
-    implementation("io.github.kdataexpectations:expectations-mysql:0.1.0")
+    implementation("io.github.kdataexpectations:expectations-core:0.2.0")
+    implementation("io.github.kdataexpectations:expectations-sql:0.2.0")
+    implementation("io.github.kdataexpectations:expectations-yaml:0.2.0")
+    implementation("io.github.kdataexpectations:expectations-mysql:0.2.0")
 }
 ```
 
-H2를 사용한다면 마지막 artifact를 `expectations-h2`로 선택한다. 애플리케이션에서 대응 JDBC 드라이버 및 연결 풀을 준비하고, 검증 전용 SELECT 권한의 독립적인 `DataSource`를 주입한다. DB 접속 정보는 YAML에 입력하지 않는다.
+H2를 사용한다면 마지막 artifact를 `expectations-h2`로, Trino를 사용한다면 `expectations-trino`로 선택한다. Trino 예제는 `io.trino:trino-jdbc:477`을 애플리케이션 의존성에 명시한다. 애플리케이션에서 대응 JDBC 드라이버 및 연결 풀을 준비하고, 검증 전용 SELECT 권한의 독립적인 `DataSource`를 주입한다. 접속 정보는 호스트가 관리한다.
 
 ```kotlin
 import io.github.kdataexpectations.core.*
@@ -153,11 +155,12 @@ suites:
 | `dataset` | 필수 | `relation`과 `query` 중 하나 |
 | `dataset.relation.name` | 필수 | 직접 조회할 테이블/뷰 이름 |
 | `dataset.relation.schema` | 선택 | 스키마 또는 MySQL DB 이름 |
+| `dataset.relation.catalog` | Trino에서 필수 | Trino에 등록된 카탈로그 이름 |
 | `parameters` | 빈 맵 | 호출 시 받을 이름과 타입 |
 | `scope` | 선택 | 시간 구간 |
 | `checks` | 1개 이상 | 검사 정의 목록 |
 
-현재 두 어댑터는 `schema.table` 형식을 사용하며 `catalog` 설정은 지원하지 않는다. Identifier는 실제 DB 컬럼/테이블 이름과 대소문자를 맞춘다. `snapshot`은 MySQL InnoDB 및 H2 2.3.232의 embedded MEMORY/CACHED base table에서만 허용하며 suite의 검사를 독립적인 트랜잭션에서 수행한다. H2 snapshot에서는 테이블 객체 및 메타데이터 변경을 감시하여 검증 중 DDL을 감지하면 `SCHEMA_CHANGED` 오류를 반환한다. H2 TCP 연결과 linked table, MySQL/H2 뷰, query dataset, native SQL은 `statement`로 검증한다. 이때 문장 간 동일한 데이터 상태는 보장되지 않는다.
+MySQL/H2는 `schema.table`을 사용한다. Trino의 구조화된 참조에는 `catalog.schema.table`을 모두 지정하고 실제 식별자의 대소문자를 맞춘다. MySQL InnoDB와 H2 2.3.232 embedded MEMORY/CACHED 테이블의 `snapshot`은 독립적인 검증 트랜잭션에서 수행한다. H2는 검증 중 테이블 객체나 메타데이터 변경을 감지하면 `SCHEMA_CHANGED`를 반환한다. Trino는 구조화된 Iceberg 테이블의 `main` 참조를 해석하고 suite의 테이블 조회를 `FOR VERSION AS OF`로 고정한다. H2 TCP·linked table, 뷰, query dataset, native SQL은 `statement`에서 문장별로 검증한다.
 
 YAML은 1 MiB 이내이며 중복 키, merge key, collection alias 및 지원되지 않는 필드를 거부한다. suite와 check ID는 비어 있으면 안 된다. 규칙별 옵션은 등록된 RuleProvider가 검증한다.
 
@@ -177,9 +180,25 @@ YAML은 1 MiB 이내이며 중복 키, merge key, collection alias 및 지원되
 
 시간 파라미터는 마이크로초(소수점 6자리) 정밀도까지만 허용한다. 기준 시각은 마이크로초로 절삭된다. 소수의 정확한 값이 중요하므로 Kotlin에서는 decimal 파라미터에 부동소수점 대신 BigDecimal을 전달한다.
 
-`scope.from`과 `scope.toExclusive`는 서로 다른 선언된 instant 파라미터를 참조하며 `from < toExclusive`여야 한다. 일반 데이터 검사는 `timestampColumn >= from AND timestampColumn < toExclusive`로 제한한다. 컬럼 존재 검사는 데이터 구간에 상관없이 메타데이터를 확인한다. 시각 컬럼은 UTC timestamp 또는 UTC로 해석할 수 있는 local date-time을 사용한다. H2의 TIMESTAMP와 MySQL의 DATETIME은 UTC local date-time으로 취급하고, H2 TIMESTAMP WITH TIME ZONE과 MySQL TIMESTAMP는 절대 시각으로 취급한다. 어댑터는 검증 세션의 시간대를 UTC로 설정하고 완료 후 복원한다. `zone`은 기본 UTC이며 시간 버킷 경계 계산에 사용된다.
+`scope.from`과 `scope.toExclusive`는 서로 다른 선언된 instant 파라미터를 참조하며 `from < toExclusive`여야 한다. 일반 데이터 검사는 `timestampColumn >= from AND timestampColumn < toExclusive`로 제한한다. 컬럼 존재 검사는 데이터 구간에 상관없이 메타데이터를 확인한다. 시각 컬럼은 UTC timestamp 또는 UTC로 해석할 수 있는 local date-time을 사용한다. H2의 `TIMESTAMP`와 MySQL의 `DATETIME`은 UTC local date-time으로 취급하고, H2 `TIMESTAMP WITH TIME ZONE`과 MySQL `TIMESTAMP`는 절대 시각으로 취급한다. `values_between` 같은 값 비교에서는 UTC local 컬럼에 `LocalDateTime` 경계를, 절대 시각 컬럼에 `Instant` 경계를 사용한다. scope 경계는 두 컬럼 유형 모두 `Instant`다. 경계는 마이크로초 정밀도까지 허용하며, 이 범위를 초과하는 H2 시각 컬럼은 시간 기반 검사에서 capability 오류를 반환한다. 어댑터는 검증 세션의 시간대를 UTC로 설정하고 완료 후 복원한다. `zone`은 기본 UTC이며 시간 버킷 경계 계산에 사용된다.
 
 파라미터는 scope와 native SQL의 `bind`에 사용한다. 기본 규칙의 `min`, `max`, `values` 등은 YAML의 리터럴 옵션이다. 문자열, Boolean, 숫자는 해당 컬럼 유형과 호환되어야 한다. 날짜/시간 컬럼의 직접 비교 경계에는 Kotlin API에서 `LocalDate`, `LocalDateTime` 또는 `Instant`를 타입에 맞추어 지정한다. YAML의 ISO 날짜 문자열은 기본 규칙의 날짜 타입 경계로 자동 변환되지 않는다.
+
+### 어댑터 기능 범위
+
+| 기능 | MySQL 8.0.43 / 8.4.4 | H2 2.3.232 | Trino 477 + Iceberg REST 1.10.0 |
+| --- | --- | --- | --- |
+| 구조화된 참조 및 인용 | `schema.table`, 백틱. 이름에 포함된 백틱은 두 번 쓴다. | `schema.table`, 큰따옴표. 이름에 포함된 큰따옴표는 두 번 쓴다. | `catalog.schema.table`, 큰따옴표 |
+| 기본 snapshot | 직접 참조하는 InnoDB 테이블 | Embedded `MEMORY`·`CACHED` 테이블과 스키마 변경 감지 | 직접 참조하는 Iceberg 테이블의 현재 `main` snapshot ID 고정 |
+| Statement | 테이블, 뷰, opt-in native SELECT | 테이블, 뷰, opt-in native SELECT | 테이블, 뷰, query dataset, opt-in native SELECT의 독립 실행 |
+| UTC 로컬 / 절대 시각 | `DATETIME` / `TIMESTAMP`, 최대 소수점 6자리 | `TIMESTAMP` / `TIMESTAMP WITH TIME ZONE`, 최대 소수점 6자리 | `TIMESTAMP` / `TIMESTAMP WITH TIME ZONE`, 최대 소수점 6자리 |
+| Deadline | Cooperative JDBC, 강제 정책 요청 시 capability 오류 | Cooperative JDBC, 강제 정책 요청 시 capability 오류 | Cooperative JDBC와 서버 query timeout, 강제 정책 요청 시 capability 오류 |
+
+Trino 읽기 계정에 대상 테이블, `system.metadata.catalogs`, 카탈로그의 `information_schema.tables` 및 해당 Iceberg 테이블의 `$refs`를 조회할 권한을 부여한다. Snapshot 조회에는 versioned SELECT도 허용해야 한다. 쿼리 상태 감시에는 같은 사용자의 쿼리를 볼 수 있는 별도 연결과 `system.runtime.queries` 조회가 필요하다. 여러 테이블의 공통 snapshot, 사용자 지정 branch/tag pin, 여러 connector의 원자적 조회는 지원 범위 밖이다. `statement` 모드는 문장 단위의 consistency를 보고하며, custom SELECT의 범위 조건은 해당 SQL에 작성한다. [Trino 실행 설정과 권한 예제](../../examples/trino-iceberg/README.md)
+
+Trino의 portable `DECIMAL`은 전체 정밀도 38자리, 소수 최대 9자리, 정수부 최대 29자리 범위로 처리한다. Trino 477에서 portable NULL 비율, AVG, rolling, 이전 기간 비교를 실행하려면 coordinator 설정에서 `deprecated.legacy-arithmetic-decimal-operators=true`를 적용한다. 어댑터는 해당 규칙에 필요한 decimal 곱셈 의미를 확인하고, 검증할 수 없는 경우 `UNSUPPORTED_CAPABILITY`를 보고한다. `TIMESTAMP`는 UTC local date-time, `TIMESTAMP WITH TIME ZONE`은 절대 시각으로 해석한다. 마이크로초보다 높은 정밀도의 temporal 타입과 복합형은 해당 타입을 읽는 규칙에서 capability 오류가 발생할 수 있다.
+
+`queryObserver`에 보고되는 physical input bytes는 드라이버의 쿼리 통계다. `TrinoAdapter(maxScanBytes = …)`는 제출 전에 coordinator 세션의 `query_max_scan_physical_bytes`가 요청한 값 이하인지 확인한다. 서버의 분산 스캔 종료는 협력적으로 집행되며 실제 스캔량이 설정값보다 늘어날 수 있다. 설정을 확인할 수 없으면 어댑터가 실행 전 `UNSUPPORTED_CAPABILITY`를 반환한다.
 
 ## 4. 공통 규칙 옵션
 
@@ -244,6 +263,8 @@ Portable 문자열 비교는 UTF-8 바이트 기준이며 숫자 경계는 DECIM
 
 집계 규칙의 `aggregate`는 `count`, `sum`, `min`, `max`, `avg` 중 하나이다. `count`는 `column` 생략 시 COUNT(*), 지정 시 COUNT(column)이다. 다른 집계에는 컬럼이 필수이며 SUM/AVG는 숫자 컬럼을 사용한다. groupBy를 지정하지 않은 경우 observed.value에 집계값이 제공된다. 그룹별 규칙은 존재하는 그룹만 평가한다. 기대하는 모든 그룹의 존재를 보장하려면 해당 도메인 규칙을 추가로 정의한다.
 
+MySQL과 H2의 snapshot 실행에서는 같은 테이블과 scope에 연속해서 적용되는 호환 규칙을 한 집계 쿼리로 처리할 수 있다. `row_count_between`, `not_null`, `null_ratio_between`, 그룹 없는 `COUNT`와 정확한 숫자 컬럼의 `MIN`·`MAX`·`SUM`·`AVG`가 대상이다. 각 규칙의 판정과 집계값은 개별적으로 보고하며, 같은 DB 쿼리에서 계산한 규칙은 실행 ID를 공유한다. 표본이 필요한 검사, 그룹 집계, native SQL, statement 모드는 개별 쿼리를 사용한다.
+
 ## 6. 시계열 검증
 
 ### Rolling mean
@@ -265,6 +286,8 @@ Portable 문자열 비교는 UTF-8 바이트 기준이며 숫자 경계는 DECIM
 현재 행을 제외하고 바로 앞 `previousRows`개 행의 NULL이 아닌 값으로 평균을 구한다. `previousRows`는 1~100000, `minBaselineSamples`는 1~previousRows이며 기본값은 previousRows이다. `partitionBy`가 없으면 전체 데이터를 한 계열로 처리한다. `orderBy`는 그룹 안에서 NULL 없이 고유해야 하며 시간 scope가 있으면 첫 번째 정렬 컬럼이 scope.timestampColumn과 같아야 한다. 필요하다면 안정적인 추가 키를 지정한다.
 
 scope 이전 자료를 baseline에 활용하지만, scope 안의 행만 평가한다. 24개 **행**을 선택하는 규칙이므로 24시간을 의미하지 않는다. 직전 평균 100, 현재 값 120, thresholdPercent 20이면 정확히 임계치에 걸려 위반이다. 상대 변화를 `100 × (현재 값 − baseline) / |baseline|`로 해석하며 `both`는 절댓값, `above`는 상승, `below`는 하락을 검사한다.
+
+`maxDeviationPercent`는 보고용 관측값이다. Trino에서 정수형 컬럼과 `COUNT`의 변화율은 소수점 12자리까지 표시한다. DECIMAL 연산의 관측값은 엔진의 나눗셈 scale을 따르므로 scale 0에서는 정수 퍼센트로 반올림될 수 있다. 임계치 판정은 비율을 곱셈으로 비교한다.
 
 ### Previous period
 
@@ -309,7 +332,7 @@ Rolling에서 history가 부족하면 결과의 reason은 `INSUFFICIENT_HISTORY`
 
 `maxAge`는 양수 ISO-8601 duration, `futureTolerance`는 0 이상이며 기본값은 PT0S이다 (예: PT15M = 15분). freshness는 scope 내에서 referenceTime 이하인 최신 시각이 referenceTime − maxAge 이상인지 검사한다. 이 시각이 없거나 referenceTime + futureTolerance보다 미래인 값이 있으면 위반이다.
 
-버킷은 `hour`, `day`를 지원하고 scope의 timestampColumn과 일치해야 한다. scope 시작과 끝을 지정한 지역 시간대의 버킷 경계에 맞춘다. 각 구간에는 적어도 한 행이 있어야 한다. day는 지역 날짜의 시작부터 다음 날짜의 시작까지이므로 DST 변경을 고려하고, hour는 시간 경계에 맞추어 한 시간씩 진행한다. 최대 512 버킷을 검사할 수 있다.
+버킷은 `hour`, `day`를 지원하고 scope의 timestampColumn과 일치해야 한다. scope 시작과 끝을 지정한 지역 시간대의 버킷 경계에 맞춘다. 각 `[from, to)` 버킷에는 적어도 한 행이 있어야 한다. `day`는 지역 날짜의 시작부터 다음 날짜의 시작까지이며, `hour`는 시각 경계에서 실제 경과 시간 한 시간씩 진행한다. 예를 들어 `America/New_York`의 봄 전환일은 23개 `hour` 버킷, 가을 전환일은 25개 `hour` 버킷이다. 가을에 반복되는 두 01시는 서로 다른 절대 시각의 버킷으로 평가한다. 최대 512 버킷을 검사할 수 있다.
 
 ## 7. 쿼리 데이터셋과 native SQL 규칙
 
@@ -419,7 +442,7 @@ Provider의 `RuleOutcome`에서 실제 위반, 필요한 경우 eligibleCount와
 
 ## 9. Spring Boot 및 EKS 설정 갱신
 
-Spring Boot 애플리케이션은 `expectations-spring-boot:0.1.0` 의존성을 추가한다. `DataPlatformAdapter` bean을 이름과 함께 제공하면 해당 bean 이름을 YAML의 dataSource ID로 등록한다. 내장 RuleProvider들과 애플리케이션이 추가한 RuleProvider bean들은 RuleRegistry에 등록된다. 직접 `DataSourceRegistry` 또는 `RuleRegistry` bean을 제공하면 그 구성을 우선한다.
+Spring Boot 애플리케이션은 `expectations-spring-boot:0.2.0` 의존성을 추가한다. `DataPlatformAdapter` bean을 이름과 함께 제공하면 해당 bean 이름을 YAML의 dataSource ID로 등록한다. 내장 RuleProvider들과 애플리케이션이 추가한 RuleProvider bean들은 RuleRegistry에 등록된다. 직접 `DataSourceRegistry` 또는 `RuleRegistry` bean을 제공하면 그 구성을 우선한다.
 
 예를 들어 검증 전용 DataSource를 이미 등록한 호스트에서 다음과 같이 MySQL 어댑터를 제공할 수 있다.
 
@@ -538,4 +561,5 @@ val budget = RunBudget(
 
 - [프로젝트 README](../../README.md)
 - [데모 실행 및 프로필](../../examples/demo-app/README.md)
+- [Trino 및 Iceberg 실행 예제](../../examples/trino-iceberg/README.md)
 - [17개 내장 규칙 및 query dataset 실행 YAML](./all-rules-h2.yaml)

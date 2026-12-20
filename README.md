@@ -1,6 +1,6 @@
 # Kotlin Data Expectations
 
-A Kotlin/JVM library for declarative, SQL-backed data quality checks. Inspired by [dbt-expectations](https://github.com/metaplane/dbt-expectations) and [Great Expectations](https://github.com/great-expectations/great_expectations), it provides a native Kotlin API, external YAML configuration and MySQL/H2 validation.
+A Kotlin/JVM library for declarative, SQL-backed data quality checks. Inspired by [dbt-expectations](https://github.com/metaplane/dbt-expectations) and [Great Expectations](https://github.com/great-expectations/great_expectations), it provides a native Kotlin API, external YAML configuration and validation on MySQL, H2, and Trino with Iceberg.
 
 ## Modules
 
@@ -11,10 +11,11 @@ A Kotlin/JVM library for declarative, SQL-backed data quality checks. Inspired b
 | expectations-jdbc | Shared JDBC execution infrastructure |
 | expectations-mysql | MySQL JDBC adapter |
 | expectations-h2 | Native H2 JDBC adapter |
+| expectations-trino | Trino JDBC adapter with Iceberg snapshot pinning |
 | expectations-yaml | YAML parsing and atomic configuration reload |
 | expectations-spring-boot | Optional Spring Boot configuration |
 
-The public validation API does not depend on Spring or a database driver. An application's registry supplies its own adapter and DataSource. Adding another SQL platform involves implementing the adapter and dialect interfaces; Trino/Iceberg and BigQuery are future adapters.
+The public validation API is independent of Spring and database drivers. An application's registry supplies its own adapter and DataSource. BigQuery is planned for v0.3.
 
 For a detailed guide to all supported rules, configuration, custom providers, Spring and Kubernetes integration, see [Usage and syntax examples](docs/examples/README.md). The [all-rules YAML example](docs/examples/all-rules-h2.yaml) is runnable with the H2 demo.
 
@@ -37,6 +38,8 @@ docker compose -f examples/demo-app/compose.yaml up -d --wait
 ./gradlew :examples:demo-app:bootRun --args='--spring.profiles.active=mysql --demo.scenario=invalid'
 docker compose -f examples/demo-app/compose.yaml down
 ```
+
+The Trino demo uses a pinned Trino coordinator, Iceberg REST catalog, and S3-compatible object store. It runs a snapshot suite and a statement suite against the same dummy Iceberg table. [Trino and Iceberg demo](examples/trino-iceberg/README.md)
 
 ## Configuration
 
@@ -67,7 +70,9 @@ suites:
         severity: warning
 ```
 
-Use a read-only account for validation. Structured relation checks use snapshot consistency by default on verified MySQL InnoDB and embedded native H2 tables. The H2 adapter detects table metadata changes during the run. Views, query datasets, and custom SELECT rules require explicit statement consistency in the initial adapters. Native SQL requires source-level opt-in and the supported read-only SQL subset. The caller decides how to handle the returned PASS, WARN, FAIL, ERROR or SKIPPED status.
+Use a read-only account for validation. Structured relation checks use snapshot consistency by default on MySQL InnoDB, native embedded H2, and direct Iceberg tables in Trino. H2 detects table metadata changes during the run. Trino pins the current Iceberg snapshot. Views, query datasets, and custom SELECT rules require explicit statement consistency. Native SQL requires source-level opt-in and the supported read-only SQL subset. The caller decides how to handle the returned PASS, WARN, FAIL, ERROR or SKIPPED status.
+
+Consecutive portable row count, NULL count and ratio, and ungrouped exact-numeric aggregate rules can share one query in a MySQL or H2 snapshot. Each rule keeps its own results and may report the same execution ID as another rule. Sampled, grouped, and native SQL rules execute separately.
 
 ### Bundled expectations
 
@@ -100,10 +105,10 @@ Declare the desired adapter and built-in rule/configuration modules, for example
 
 ```kotlin
 dependencies {
-    implementation("io.github.kdataexpectations:expectations-core:0.1.0")
-    implementation("io.github.kdataexpectations:expectations-sql:0.1.0")
-    implementation("io.github.kdataexpectations:expectations-yaml:0.1.0")
-    implementation("io.github.kdataexpectations:expectations-mysql:0.1.0")
+    implementation("io.github.kdataexpectations:expectations-core:0.2.0")
+    implementation("io.github.kdataexpectations:expectations-sql:0.2.0")
+    implementation("io.github.kdataexpectations:expectations-yaml:0.2.0")
+    implementation("io.github.kdataexpectations:expectations-mysql:0.2.0")
 }
 ```
 
@@ -129,11 +134,12 @@ val report = validator.validate(ValidationRequest("observations"))
 ```bash
 ./gradlew check
 ./gradlew :expectations-mysql:integrationTest
+./gradlew :expectations-trino:integrationTest
 ./gradlew :examples:demo-app:packagedSmokeTest
 ./gradlew build publishToMavenLocal
 ```
 
-The MySQL integration task requires a working Docker runtime. The H2 adapter and default demo run without Docker. See the [sample README](examples/demo-app/README.md) for scenario details.
+The MySQL and Trino integration tasks require a working Docker runtime. The H2 adapter and default demo run without Docker. [H2 and MySQL sample](examples/demo-app/README.md) · [Trino and Iceberg sample](examples/trino-iceberg/README.md)
 
 ## Development handoff
 

@@ -43,6 +43,12 @@ internal class RuleOptions(val rule: RuleSpec) {
     val options = rule.options
     val nativeSemantics: Boolean get() = optionalString("semantics") == "native"
 
+    fun supportsMetricBatch(type: RuleType): Boolean = rule.sampleLimit == 0 && !nativeSemantics && when (type) {
+        RuleType.ROW_COUNT, RuleType.NOT_NULL, RuleType.NULL_RATIO -> true
+        RuleType.AGGREGATE -> identifiers("groupBy", required = false).isEmpty()
+        else -> false
+    }
+
     fun validate(type: RuleType) {
         val unknown = options.keys - type.options - "semantics"
         if (unknown.isNotEmpty()) invalid("Unknown rule options: ${unknown.sorted().joinToString()}")
@@ -278,8 +284,11 @@ internal fun decimalValue(value: Any, name: String): BigDecimal {
     }
 }
 
-private class SqlRuleProvider(private val ruleType: RuleType) : RuleProvider {
+private class SqlRuleProvider(private val ruleType: RuleType) : SnapshotBatchRuleProvider {
     override val type: String get() = ruleType.id
+
+    override fun batchOperation(rule: RuleSpec, request: ExecutionRequest): PlanOperation? =
+        if (RuleOptions(rule).supportsMetricBatch(ruleType)) plan(rule, request) else null
 
     override fun validate(rule: RuleSpec) = RuleOptions(rule).validate(ruleType)
 

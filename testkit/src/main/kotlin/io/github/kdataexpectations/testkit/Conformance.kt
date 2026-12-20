@@ -11,6 +11,7 @@ import java.sql.Timestamp
 import java.time.Instant
 import java.time.Duration
 import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.TimeZone
 import java.util.logging.Logger
@@ -44,7 +45,21 @@ object Conformance {
 
     data class Expected(val status: ValidationStatus, val violations: Long? = null)
 
-    private fun time(hour: Long): Instant = baseInstant.plusSeconds(hour * 3600)
+    internal fun time(hour: Long): Instant = baseInstant.plusSeconds(hour * 3600)
+
+    private val measurements = listOf(
+        Measurement(1, "A", 0, "10", "ABC", 1, 2),
+        Measurement(2, "A", 1, null, "abc", 2, 1),
+        Measurement(2, "A", 2, "30", "ABC ", 3, 3),
+        Measurement(3, "B", 2, "20", "É", 4, 5),
+        Measurement(4, "B", 3, "-1", "é", 5, 5),
+    )
+    private val histories = mapOf(
+        "A" to listOf(0L to 100, 1L to 100, 2L to 100, 3L to 120),
+        "B" to listOf(0L to 100, 1L to 100, 2L to 100, 3L to 80),
+        "C" to listOf(0L to 0, 1L to 0, 2L to 0, 3L to 5),
+        "D" to listOf(2L to 100, 3L to 120),
+    )
 
     fun seed(writer: DataSource, mysql: Boolean) {
         val engine = if (mysql) " ENGINE=InnoDB" else ""
@@ -66,14 +81,7 @@ object Conformance {
                 statement.executeUpdate("CREATE VIEW measurement_view AS SELECT * FROM measurements")
             }
             connection.prepareStatement("INSERT INTO measurements VALUES (?, ?, ?, ?, ?, ?, ?)").use { statement ->
-                val values = listOf(
-                    Measurement(1, "A", 0, "10", "ABC", 1, 2),
-                    Measurement(2, "A", 1, null, "abc", 2, 1),
-                    Measurement(2, "A", 2, "30", "ABC ", 3, 3),
-                    Measurement(3, "B", 2, "20", "É", 4, 5),
-                    Measurement(4, "B", 3, "-1", "é", 5, 5),
-                )
-                values.forEach { row ->
+                measurements.forEach { row ->
                     statement.setLong(1, row.id)
                     statement.setString(2, row.series)
                     statement.setTimestamp(3, Timestamp.from(time(row.hour)), utcCalendar())
@@ -86,12 +94,6 @@ object Conformance {
                 statement.executeBatch()
             }
             connection.prepareStatement("INSERT INTO observations VALUES (?, ?, ?)").use { statement ->
-                val histories = mapOf(
-                    "A" to listOf(0L to 100, 1L to 100, 2L to 100, 3L to 120),
-                    "B" to listOf(0L to 100, 1L to 100, 2L to 100, 3L to 80),
-                    "C" to listOf(0L to 0, 1L to 0, 2L to 0, 3L to 5),
-                    "D" to listOf(2L to 100, 3L to 120),
-                )
                 histories.forEach { (series, observations) ->
                     observations.forEach { (hour, value) ->
                         statement.setString(1, series)
@@ -101,6 +103,33 @@ object Conformance {
                     }
                 }
                 statement.executeBatch()
+            }
+        }
+    }
+
+    /** Seed the same measurements using two Iceberg commits in the connection's selected schema. */
+    fun seedIceberg(writer: DataSource) {
+        val format = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC)
+        fun timestamp(hour: Long) = "TIMESTAMP '${format.format(time(hour))}'"
+        val values = measurements.joinToString { row ->
+            "(${row.id}, '${row.series}', ${timestamp(row.hour)}, ${row.amount ?: "NULL"}, " +
+                "'${row.category}', ${row.low}, ${row.high})"
+        }
+        val observations = histories.flatMap { (series, rows) ->
+            rows.map { (hour, value) -> "('$series', ${timestamp(hour)}, $value)" }
+        }.joinToString()
+        writer.connection.use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeUpdate("""
+                    CREATE TABLE measurements (
+                        id BIGINT, series_id VARCHAR(32), observed_at TIMESTAMP(6),
+                        amount DECIMAL(20,4), category VARCHAR(64), low_amount DECIMAL(20,4), high_amount DECIMAL(20,4)
+                    )
+                """.trimIndent())
+                statement.executeUpdate("CREATE TABLE observations (series_id VARCHAR(32), observed_at TIMESTAMP(6), amount DECIMAL(20,4))")
+                statement.executeUpdate("INSERT INTO measurements VALUES $values")
+                statement.executeUpdate("INSERT INTO observations VALUES $observations")
+                statement.executeUpdate("CREATE VIEW measurement_view AS SELECT * FROM measurements")
             }
         }
     }
@@ -117,7 +146,7 @@ object Conformance {
 
     private fun utcCalendar() = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
 
-    private fun spec(id: String, type: String, vararg options: Pair<String, Any?>): RuleSpec =
+    internal fun spec(id: String, type: String, vararg options: Pair<String, Any?>): RuleSpec =
         RuleSpec(id, type, linkedMapOf(*options))
 
     fun validate(
@@ -138,10 +167,11 @@ object Conformance {
         relationName: String,
         schema: String,
         consistency: ConsistencyMode = ConsistencyMode.SNAPSHOT,
+        catalog: String? = null,
     ): SuiteSpec = SuiteSpec(
         "standard",
         "fixture",
-        DatasetRef.Relation(RelationRef(relationName, schema)),
+        DatasetRef.Relation(RelationRef(relationName, schema, catalog)),
         listOf(
             spec("row-count", "row_count_between", "min" to 5, "max" to 5),
             spec("group-count", "grouped_row_count_between", "groupBy" to listOf("series_id"), "min" to 2, "max" to 2),
@@ -160,9 +190,9 @@ object Conformance {
         consistency = consistency,
     )
 
-    fun verifyStandard(adapter: DataPlatformAdapter, schema: String) {
+    fun verifyStandard(adapter: DataPlatformAdapter, schema: String, catalog: String? = null) {
         expect(
-            validate(adapter, standardSuite("measurements", schema)),
+            validate(adapter, standardSuite("measurements", schema, catalog = catalog)),
             mapOf(
                 "row-count" to Expected(ValidationStatus.PASS, 0),
                 "group-count" to Expected(ValidationStatus.FAIL, 1),
@@ -181,7 +211,7 @@ object Conformance {
         )
     }
 
-    fun verifyTimeSeries(adapter: DataPlatformAdapter, schema: String) {
+    fun verifyTimeSeries(adapter: DataPlatformAdapter, schema: String, catalog: String? = null) {
         val options = mapOf(
             "column" to "amount",
             "partitionBy" to listOf("series_id"),
@@ -192,7 +222,7 @@ object Conformance {
             "direction" to "both",
         )
         val suite = SuiteSpec(
-            "time-series", "fixture", DatasetRef.Relation(RelationRef("observations", schema)),
+            "time-series", "fixture", DatasetRef.Relation(RelationRef("observations", schema, catalog)),
             listOf(
                 RuleSpec("rolling", "rolling_mean_deviation", options),
                 RuleSpec("above", "rolling_mean_deviation", options + ("direction" to "above")),
@@ -220,9 +250,9 @@ object Conformance {
         }
     }
 
-    fun verifyBuckets(adapter: DataPlatformAdapter, schema: String) {
+    fun verifyBuckets(adapter: DataPlatformAdapter, schema: String, catalog: String? = null) {
         val suite = SuiteSpec(
-            "buckets", "fixture", DatasetRef.Relation(RelationRef("measurements", schema)),
+            "buckets", "fixture", DatasetRef.Relation(RelationRef("measurements", schema, catalog)),
             listOf(spec("coverage", "required_time_buckets", "timestampColumn" to "observed_at", "bucket" to "hour")),
             ScopeSpec("observed_at", "from", "until"),
             mapOf("from" to ParameterType.INSTANT, "until" to ParameterType.INSTANT),
@@ -233,7 +263,7 @@ object Conformance {
         )
     }
 
-    fun verifyNative(adapter: DataPlatformAdapter, schema: String, platform: String) {
+    fun verifyNative(adapter: DataPlatformAdapter, schema: String, platform: String, catalog: String? = null) {
         val query = DatasetRef.Query(platform, "SELECT id, category FROM measurements WHERE category = ?", listOf("label"))
         val suite = SuiteSpec(
             "bound-query", "fixture", query,
@@ -246,7 +276,7 @@ object Conformance {
             "Snapshot mode must reject opaque SQL"
         }
         val custom = SuiteSpec(
-            "native", "fixture", DatasetRef.Relation(RelationRef("measurements", schema)),
+            "native", "fixture", DatasetRef.Relation(RelationRef("measurements", schema, catalog)),
             listOf(spec("custom", "unexpected_rows", "platform" to platform,
                 "effectiveTarget" to "measurements", "sql" to "SELECT id FROM measurements WHERE amount > ?", "bind" to listOf("limit"))),
             parameters = mapOf("limit" to ParameterType.INTEGER), consistency = ConsistencyMode.STATEMENT,
@@ -254,6 +284,7 @@ object Conformance {
         expect(validate(adapter, custom, mapOf("limit" to 20L)), mapOf("custom" to Expected(ValidationStatus.FAIL, 1)))
         check(validate(adapter, suite.copy(dataset = query.copy(sql = "SELECT id FROM measurements; DROP TABLE measurements")), injection).status == ValidationStatus.ERROR)
         check(validate(adapter, suite.copy(dataset = query.copy(platform = "unsupported")), injection).status == ValidationStatus.ERROR)
+        verifyDatasetContracts(adapter, schema, platform, catalog)
     }
 
     fun verifyCustomProvider(
@@ -261,6 +292,7 @@ object Conformance {
         disabledAdapter: DataPlatformAdapter,
         schema: String,
         platform: String,
+        catalog: String? = null,
     ) {
         val provider = object : RuleProvider {
             override val type = "custom_threshold"
@@ -279,7 +311,7 @@ object Conformance {
             override fun evaluate(rule: RuleSpec, result: QueryResult): RuleOutcome =
                 RuleOutcome(violations = (result.rows.single().values.single() as Number).toLong())
         }
-        val suite = SuiteSpec("custom-provider", "fixture", DatasetRef.Relation(RelationRef("measurements", schema)),
+        val suite = SuiteSpec("custom-provider", "fixture", DatasetRef.Relation(RelationRef("measurements", schema, catalog)),
             listOf(RuleSpec("named", provider.type), RuleSpec("direct", provider.type)),
             parameters = mapOf("limit" to ParameterType.DECIMAL), consistency = ConsistencyMode.STATEMENT)
         fun report(source: DataPlatformAdapter, spec: SuiteSpec = suite): ValidationReport {
@@ -307,7 +339,7 @@ object Conformance {
                     "INSERT INTO alias_periods VALUES ('A',100,'2025-01-01 00:00:00'), ('A',120,'2025-01-01 01:00:00')"
                 )
                 statement.executeUpdate("CREATE TABLE exact_numbers (amount DECIMAL(38,9))$engine")
-                statement.executeUpdate("INSERT INTO exact_numbers VALUES (9007199254740993)")
+                statement.executeUpdate("INSERT INTO exact_numbers VALUES (9007199254740993.000000001)")
             }
         }
         val scope = ScopeSpec("observed_at", "from", "until")
@@ -325,13 +357,20 @@ object Conformance {
         val range = spec("precision", "values_between", "column" to "amount", "max" to BigDecimal("9007199254740992"))
         val precision = SuiteSpec("exact", "fixture", DatasetRef.Relation(RelationRef("exact_numbers", schema)), listOf(range))
         expect(validate(adapter, precision), mapOf("precision" to Expected(ValidationStatus.FAIL, 1)))
+        val adjacent = range.copy(options = range.options + ("max" to BigDecimal("9007199254740993.000000000")))
+        val exact = range.copy(options = range.options + ("max" to BigDecimal("9007199254740993.000000001")))
+        expect(validate(adapter, precision.copy(rules = listOf(adjacent))), mapOf("precision" to Expected(ValidationStatus.FAIL, 1)))
+        expect(validate(adapter, precision.copy(rules = listOf(exact))), mapOf("precision" to Expected(ValidationStatus.PASS, 0)))
+        val tooPrecise = range.copy(options = range.options + ("max" to BigDecimal("9007199254740993.0000000001")))
+        val invalid = validate(adapter, precision.copy(rules = listOf(tooPrecise)))
+        check(invalid.executionErrorCode == "INVALID_CONFIG" && invalid.configError?.contains("DECIMAL(38,9)") == true) { "$invalid" }
         val approximate = range.copy(options = range.options + ("max" to 9007199254740992.0))
         check(validate(adapter, precision.copy(rules = listOf(approximate))).status == ValidationStatus.ERROR)
     }
 
-    fun verifySamples(adapter: DataPlatformAdapter, schema: String, platform: String) {
+    fun verifySamples(adapter: DataPlatformAdapter, schema: String, platform: String, catalog: String? = null) {
         val suite = SuiteSpec(
-            "samples", "fixture", DatasetRef.Relation(RelationRef("measurements", schema)),
+            "samples", "fixture", DatasetRef.Relation(RelationRef("measurements", schema, catalog)),
             listOf(
                 spec("not-null", "not_null", "column" to "amount").copy(sampleLimit = 1, sampleColumns = listOf("id")),
                 spec("range", "values_between", "column" to "amount", "min" to 0, "max" to 20)
@@ -561,6 +600,7 @@ object Conformance {
                     ('zero','2025-01-01 02:00:00',0),('zero','2025-01-01 03:00:00',1)
                 """.trimIndent())
                 statement.executeUpdate("CREATE TABLE rolling_key_guard (series_id VARCHAR(32), observed_at $timeType, amount DECIMAL(20,4))$engine")
+                statement.executeUpdate("CREATE VIEW rolling_key_guard_view AS SELECT * FROM rolling_key_guard")
                 statement.executeUpdate("""
                     INSERT INTO rolling_key_guard VALUES
                     ('A','2025-01-01 00:00:00',100),('A','2025-01-01 01:00:00',100),
@@ -629,26 +669,64 @@ object Conformance {
             values.mapValues { BoundValue(it.value) }, time(4), RunBudget())
         val provider = BuiltInRules.providers().first { it.type == guardRule.type }
         val budget = RemainingBudget(30_000, 30)
-        adapter.open(request).use { context ->
-            val compiled = context.compile(provider.plan(guardRule, request))
-            writer.connection.use { connection ->
-                connection.createStatement().use {
-                    it.executeUpdate("INSERT INTO rolling_key_guard VALUES ('A','2025-01-01 03:00:00',101)")
+        val view = guard.copy(dataset = DatasetRef.Relation(RelationRef("rolling_key_guard_view", schema)))
+        for (statementSuite in listOf(guard, view)) {
+            val statementRequest = request.copy(suite = statementSuite)
+            adapter.open(statementRequest).use { context ->
+                val compiled = context.compile(provider.plan(guardRule, statementRequest))
+                writer.connection.use { connection ->
+                    connection.autoCommit = false
+                    connection.createStatement().use {
+                        it.executeUpdate("INSERT INTO rolling_key_guard VALUES ('A','2025-01-01 03:00:00',101)")
+                    }
+                    // The statement overlapping uncommitted writes sees coherent committed data.
+                    expect(validate(adapter, statementSuite, values), mapOf("guard" to Expected(ValidationStatus.PASS, 0)))
+                    connection.commit()
                 }
+                val error = runCatching {
+                    context.start(compiled, budget).use { provider.evaluate(guardRule, it.awaitOutcome(budget)) }
+                }.exceptionOrNull()
+                check(error is ValidationException && error.code == "INVALID_ORDER_KEY") {
+                    "Statement-mode rolling calculation did not reject a committed duplicate: $error"
+                }
+                val rejected = validate(adapter, statementSuite, values).results.single()
+                check(rejected.code == "INVALID_ORDER_KEY" && rejected.executionIds.size == 1) { "$rejected" }
+                writer.connection.use { connection ->
+                    connection.autoCommit = false
+                    connection.createStatement().use { it.executeUpdate("DELETE FROM rolling_key_guard WHERE amount=101") }
+                    val pendingDelete = validate(adapter, statementSuite, values).results.single()
+                    check(pendingDelete.code == "INVALID_ORDER_KEY" && pendingDelete.executionIds.size == 1) { "$pendingDelete" }
+                    connection.commit()
+                }
+                val next = context.compile(provider.plan(guardRule, statementRequest))
+                val outcome = context.start(next, budget).use { provider.evaluate(guardRule, it.awaitOutcome(budget)) }
+                check(outcome.violations == 0L && outcome.evaluatedCount == 1L)
             }
-            val error = runCatching {
-                context.start(compiled, budget).use { provider.evaluate(guardRule, it.awaitOutcome(budget)) }
-            }.exceptionOrNull()
-            check(error is ValidationException && error.code == "INVALID_ORDER_KEY") {
-                "Statement-mode rolling calculation did not reject a committed duplicate: $error"
-            }
-            writer.connection.use { connection ->
-                connection.createStatement().use { it.executeUpdate("DELETE FROM rolling_key_guard WHERE amount=101") }
-            }
-            val next = context.compile(provider.plan(guardRule, request))
-            val outcome = context.start(next, budget).use { provider.evaluate(guardRule, it.awaitOutcome(budget)) }
-            check(outcome.violations == 0L && outcome.evaluatedCount == 1L)
         }
+
+        val pinnedRequest = request.copy(suite = guard.copy(consistency = ConsistencyMode.SNAPSHOT))
+        adapter.open(pinnedRequest).use { context ->
+            fun evaluate(): RuleOutcome {
+                val compiled = context.compile(provider.plan(guardRule, pinnedRequest))
+                return context.start(compiled, budget).use { provider.evaluate(guardRule, it.awaitOutcome(budget)) }
+            }
+            val before = evaluate()
+            check(before.violations == 0L && before.evaluatedCount == 1L) { "$before" }
+            writer.connection.use { connection ->
+                connection.autoCommit = false
+                connection.createStatement().use {
+                    it.executeUpdate("DELETE FROM rolling_key_guard WHERE observed_at = '2025-01-01 02:00:00'")
+                    it.executeUpdate("INSERT INTO rolling_key_guard VALUES ('A','2025-01-01 02:30:00',25)")
+                }
+                connection.commit()
+            }
+            val latest = validate(adapter, guard, values)
+            expect(latest, mapOf("guard" to Expected(ValidationStatus.FAIL, 1)))
+            check(latest.results.single().evaluatedCount == 1L) { "$latest" }
+            val after = evaluate()
+            check(after == before) { "Rolling result changed within a pinned snapshot: before=$before after=$after" }
+        }
+        verifyAnomalyContracts(adapter, writer, schema, mysql)
     }
 
     fun verifyRuleMatrix(adapter: DataPlatformAdapter, writer: DataSource, schema: String, mysql: Boolean) {
@@ -695,6 +773,7 @@ object Conformance {
             ScopeSpec("observed_at", "from", "until"), mapOf("from" to ParameterType.INSTANT, "until" to ParameterType.INSTANT))
         expect(validate(adapter, bucket, mapOf("from" to time(0), "until" to time(2))),
             mapOf("coverage" to Expected(ValidationStatus.FAIL, 2)))
+        verifyRowAndAggregateContracts(adapter, writer, schema, mysql)
     }
 
     fun verifyRelationBoundary(adapter: DataPlatformAdapter, schema: String, mysql: Boolean) {
@@ -711,7 +790,7 @@ object Conformance {
         check(validate(adapter, suite.copy(dataset = DatasetRef.Relation(RelationRef("no_such_table", schema)))).status == ValidationStatus.ERROR)
     }
 
-    private fun expect(report: ValidationReport, expected: Map<String, Expected>) {
+    internal fun expect(report: ValidationReport, expected: Map<String, Expected>) {
         check(report.results.map { it.id }.toSet() == expected.keys) {
             "Unexpected result identifiers: ${report.results.map { it.id }}, report: $report"
         }

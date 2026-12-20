@@ -8,6 +8,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 import java.util.concurrent.CancellationException
 import kotlin.math.ceil
 
@@ -52,19 +53,29 @@ class Validator(
                 if (suite.consistency != context.consistency.mode) {
                     throw ValidationException("UNSUPPORTED_CONSISTENCY", "Adapter did not provide requested consistency")
                 }
-                for (rule in suite.rules) {
-                    val remaining = deadline.remainingOrNull()
-                    if (remaining == null) {
+                val batchContext = (context as? SnapshotBatchRunContext)?.takeIf {
+                    suite.consistency == ConsistencyMode.SNAPSHOT && suite.dataset is DatasetRef.Relation
+                }
+                var nextBatchIndex = 0
+                var prefetched = emptyMap<String, PrefetchedMetrics>()
+                for ((index, rule) in suite.rules.withIndex()) {
+                    if (executionError != null) {
+                        results.add(unexecuted(rule, "Execution context is no longer usable"))
+                        continue
+                    }
+                    if (deadline.remainingOrNull() == null) {
                         executionError = "Suite deadline exceeded"
                         executionCode = "TIMEOUT"
                         results.add(unexecuted(rule, "Suite deadline exceeded"))
                         continue
                     }
-                    if (executionError != null) {
-                        results.add(unexecuted(rule, "Execution context is no longer usable"))
-                        continue
+                    if (batchContext != null && index >= nextBatchIndex) {
+                        val operations = batchOperations(execution, index)
+                        nextBatchIndex = index + operations.size.coerceAtLeast(1)
+                        prefetched = if (operations.size > 1) executeBatch(operations, batchContext, deadline)
+                        else emptyMap()
                     }
-                    val result = executeRule(rule, execution, context, deadline)
+                    val result = executeRule(rule, execution, context, deadline, prefetched[rule.id])
                     results.add(result)
                     if (result.status == ValidationStatus.ERROR &&
                         result.code in setOf("TIMEOUT", "CONNECTION_ERROR", "CONNECTION", "CANCEL_UNCONFIRMED", "DEADLINE", "DEADLINE_EXCEEDED", "RESOURCE_ERROR", "SCHEMA_CHANGED")
@@ -74,10 +85,14 @@ class Validator(
                     }
                 }
             }
+            if (executionError == null && deadline.remainingOrNull() == null) {
+                executionError = "Suite deadline exceeded during execution context cleanup"
+                executionCode = "TIMEOUT"
+            }
         } catch (error: Exception) {
             propagateCancellation(error)
             executionCode = (error as? ValidationException)?.code ?: "EXECUTION_ERROR"
-            executionError = error.message ?: "Validation could not execute"
+            executionError = error.message?.takeIf(String::isNotBlank) ?: "Validation could not execute"
             suite?.rules?.drop(results.size)?.forEach { results.add(unexecuted(it, executionError!!)) }
         }
         return ValidationReport(
@@ -140,53 +155,105 @@ class Validator(
         }
     }
 
+    private fun batchOperations(execution: ExecutionRequest, index: Int): List<PlanOperation> = buildList {
+        val specs = execution.suite.rules
+        for (offset in index until minOf(specs.size, index + SnapshotBatchRunContext.MAX_OPERATIONS)) {
+            val rule = specs[offset]
+            val provider = rules.get(rule.type) as? SnapshotBatchRuleProvider ?: break
+            val operation = try {
+                provider.batchOperation(rule, execution)
+            } catch (error: Exception) {
+                propagateCancellation(error)
+                null // Let standalone planning report this rule's failure in its original order.
+            } ?: break
+            if (operation.rule != rule || operation.request != execution || operation.native != null) break
+            add(operation)
+        }
+    }
+
+    private data class PrefetchedMetrics(
+        val executionIds: List<String>,
+        val started: Long,
+        val result: Result<QueryResult>? = null,
+    )
+
+    private fun executeBatch(
+        operations: List<PlanOperation>,
+        context: SnapshotBatchRunContext,
+        deadline: Deadline,
+    ): Map<String, PrefetchedMetrics> {
+        val started = System.nanoTime()
+        val executionIds = mutableListOf<String>()
+        return try {
+            val batch = context.compileBatch(operations) ?: return emptyMap()
+            if (batch.query.nativeSql || batch.query.shape != ResultShape.ROWS ||
+                batch.resultColumns.size != operations.size) {
+                throw ValidationException("INVALID_RESULT", "Batch must return one scalar projection per rule")
+            }
+            val result = executeQuery(batch.query, context, deadline, executionIds)
+            val labels = batch.resultColumns.flatMap { it.keys }
+            val row = result.rows.singleOrNull()
+            if (row == null || row.keys != labels.toSet() || labels.size != result.columns.size ||
+                labels.toSet() != result.columns.toSet()) {
+                throw ValidationException("INVALID_RESULT", "Batch query returned unexpected metric columns or rows")
+            }
+            operations.zip(batch.resultColumns).associate { (operation, columns) ->
+                val values = columns.entries.associate { (label, metric) -> metric to row.getValue(label) }
+                val projection = QueryResult(listOf(values), columns.values.toList())
+                operation.rule.id to PrefetchedMetrics(executionIds.toList(), started, Result.success(projection))
+            }
+        } catch (error: Exception) {
+            propagateCancellation(error)
+            val failureCode = (error as? ValidationException)?.code
+            if (failureCode in setOf("QUERY_ERROR", "INVALID_RESULT", "UNSUPPORTED_TYPE", "RESULT_LIMIT_EXCEEDED") &&
+                error.suppressed.isEmpty()) {
+                // A statement-local failure can be isolated by retrying the original queries in the same snapshot.
+                operations.associate { it.rule.id to PrefetchedMetrics(executionIds.toList(), started) }
+            } else {
+                mapOf(operations.first().rule.id to PrefetchedMetrics(executionIds.toList(), started, Result.failure(error)))
+            }
+        }
+    }
+
     private fun executeRule(
         rule: RuleSpec,
         execution: ExecutionRequest,
         context: RunContext,
         deadline: Deadline,
+        prefetched: PrefetchedMetrics?,
     ): RuleResult {
-        val started = System.nanoTime()
-        val executionIds = mutableListOf<String>()
+        val started = prefetched?.started ?: System.nanoTime()
+        val executionIds = prefetched?.executionIds.orEmpty().toMutableList()
         var effectiveTarget = (execution.suite.dataset as? DatasetRef.Relation)?.relation?.let {
             listOfNotNull(it.catalog, it.schema, it.name).joinToString(".")
         }
         var scopeApplication = "AUTO"
         return try {
             val provider = rules.get(rule.type)
-            val operations = provider.planOperations(rule, execution)
-            if (operations.isEmpty() || operations.size > 100 || operations.any { it.request != execution }) {
-                throw ValidationException("INVALID_PLAN", "Rule must use the active dataset, scope and parameters")
-            }
-            if (operations.size > 1 && execution.suite.consistency == ConsistencyMode.STATEMENT) {
-                throw ValidationException("UNSUPPORTED_CONSISTENCY", "Multi-operation rules require snapshot consistency")
-            }
-            val queryResults = operations.map { operation ->
-                val customTarget = operation.native?.effectiveTarget ?: if (operation.rule.type == "unexpected_rows") {
-                    operation.rule.options["effectiveTarget"] as? String
-                } else null
-                if (customTarget != null) {
-                    effectiveTarget = customTarget
-                    scopeApplication = "CUSTOM"
+            val queryResults = prefetched?.result?.getOrThrow()?.let(::listOf) ?: run {
+                val operations = provider.planOperations(rule, execution)
+                if (operations.isEmpty() || operations.size > 100 || operations.any { it.request != execution }) {
+                    throw ValidationException("INVALID_PLAN", "Rule must use the active dataset, scope and parameters")
                 }
-                if (operation.native != null && execution.suite.consistency != ConsistencyMode.STATEMENT) {
-                    throw ValidationException("UNSUPPORTED_CONSISTENCY", "Native plans require statement consistency")
+                if (operations.size > 1 && execution.suite.consistency == ConsistencyMode.STATEMENT) {
+                    throw ValidationException("UNSUPPORTED_CONSISTENCY", "Multi-operation rules require snapshot consistency")
                 }
-                val query = context.compile(operation)
-                if (query.nativeSql && context.consistency.mode != ConsistencyMode.STATEMENT) {
-                    throw ValidationException("UNSUPPORTED_CONSISTENCY", "Native SQL requires statement consistency")
-                }
-                context.start(query, deadline.remaining()).use { handle ->
-                    executionIds.add(handle.executionId)
-                    try {
-                        handle.awaitOutcome(deadline.remaining()).also { deadline.remaining() }
-                    } catch (error: Exception) {
-                        if (handle.terminalStatus() == TerminalStatus.RUNNING ||
-                            handle.terminalStatus() == TerminalStatus.UNKNOWN) {
-                            try { handle.requestCancel() } catch (_: Exception) { /* original error is retained */ }
-                        }
-                        throw error
+                operations.map { operation ->
+                    val customTarget = operation.native?.effectiveTarget ?: if (operation.rule.type == "unexpected_rows") {
+                        operation.rule.options["effectiveTarget"] as? String
+                    } else null
+                    if (customTarget != null) {
+                        effectiveTarget = customTarget
+                        scopeApplication = "CUSTOM"
                     }
+                    if (operation.native != null && execution.suite.consistency != ConsistencyMode.STATEMENT) {
+                        throw ValidationException("UNSUPPORTED_CONSISTENCY", "Native plans require statement consistency")
+                    }
+                    val query = context.compile(operation)
+                    if (query.nativeSql && context.consistency.mode != ConsistencyMode.STATEMENT) {
+                        throw ValidationException("UNSUPPORTED_CONSISTENCY", "Native SQL requires statement consistency")
+                    }
+                    executeQuery(query, context, deadline, executionIds)
                 }
             }
             val outcome = provider.evaluateOperations(rule, queryResults)
@@ -195,18 +262,20 @@ class Validator(
                 outcome.samples.any { row -> row.keys.any { it !in rule.sampleColumns } }) {
                 throw ValidationException("INVALID_RESULT", "Rule returned samples outside its configured projection")
             }
-            val status = evaluateStatus(rule, outcome)
+            val (status, decisionReason) = evaluateStatus(rule, outcome)
             RuleResult(rule.id, rule.type, status, rule.severity, outcome.violations,
                 outcome.targetCount, outcome.eligibleCount, outcome.evaluatedCount, outcome.skippedCount,
-                outcome.observed, rule.options.filterKeys { it !in setOf("sql", "bind") },
-                outcome.reason, durationMillis = elapsed(started), executionId = executionIds.lastOrNull(),
+                outcome.observed, expectedOptions(rule),
+                outcome.reason?.takeIf(String::isNotBlank) ?: decisionReason,
+                durationMillis = elapsed(started), executionId = executionIds.lastOrNull(),
                 executionIds = executionIds.toList(), effectiveTarget = effectiveTarget,
                 scopeApplication = scopeApplication,
                 samples = outcome.samples)
         } catch (error: Exception) {
             propagateCancellation(error)
             RuleResult(rule.id, rule.type, ValidationStatus.ERROR, rule.severity,
-                reason = error.message ?: "Rule execution failed",
+                expected = expectedOptions(rule),
+                reason = error.message?.takeIf(String::isNotBlank) ?: "Rule execution failed",
                 code = (error as? ValidationException)?.code ?: "RULE_ERROR",
                 durationMillis = elapsed(started), executionId = executionIds.lastOrNull(),
                 executionIds = executionIds.toList(), effectiveTarget = effectiveTarget,
@@ -214,7 +283,34 @@ class Validator(
         }
     }
 
-    private fun evaluateStatus(rule: RuleSpec, outcome: RuleOutcome): ValidationStatus {
+    private fun executeQuery(
+        query: CompiledPlan,
+        context: RunContext,
+        deadline: Deadline,
+        executionIds: MutableList<String>,
+    ): QueryResult = context.start(query, deadline.remaining()).use { handle ->
+        try {
+            handle.awaitOutcome(deadline.remaining()).also { deadline.remaining() }
+        } catch (error: Exception) {
+            if (handle.terminalStatus() in setOf(TerminalStatus.RUNNING, TerminalStatus.UNKNOWN)) {
+                try { handle.requestCancel() } catch (_: Exception) { /* original error is retained */ }
+            }
+            throw error
+        } finally {
+            executionIds.add(handle.executionId)
+        }
+    }
+
+    private fun expectedOptions(rule: RuleSpec): Map<String, Any?> = buildMap {
+        putAll(rule.options.filterKeys { it !in setOf("sql", "bind", "maxFailures", "maxFailureRatio") })
+        put("nullPolicy", rule.nullPolicy.name.lowercase(Locale.ROOT))
+        put("noDataPolicy", rule.noDataPolicy.name.lowercase(Locale.ROOT))
+        rule.maxFailureRatio?.let { put("maxFailureRatio", it) }
+        val failureLimit = rule.maxFailures ?: if (rule.maxFailureRatio == null) 0L else null
+        failureLimit?.let { put("maxFailures", it) }
+    }
+
+    private fun evaluateStatus(rule: RuleSpec, outcome: RuleOutcome): Pair<ValidationStatus, String> {
         val defaultStrict = rule.maxFailures == null && rule.maxFailureRatio == null
         val countViolation = rule.maxFailures?.let { outcome.violations > it } ?: (defaultStrict && outcome.violations > 0)
         val ratioViolation = rule.maxFailureRatio?.let { ratio ->
@@ -223,17 +319,23 @@ class Validator(
         } ?: false
         val insufficient = outcome.noData || outcome.skippedCount > 0 ||
             (rule.maxFailureRatio != null && outcome.eligibleCount == 0L)
-        return when {
-            countViolation || ratioViolation || (insufficient && rule.noDataPolicy == NoDataPolicy.FAIL) ->
-                if (rule.severity == Severity.WARNING) ValidationStatus.WARN else ValidationStatus.FAIL
-            insufficient -> ValidationStatus.SKIPPED
-            else -> ValidationStatus.PASS
+        val violationReason = when {
+            countViolation && ratioViolation -> "Failure count and ratio exceed their limits"
+            countViolation -> "Failure count exceeds its limit"
+            ratioViolation -> "Failure ratio exceeds its limit"
+            insufficient && rule.noDataPolicy == NoDataPolicy.FAIL -> "Insufficient data and noDataPolicy is fail"
+            else -> null
         }
+        if (violationReason != null) {
+            return (if (rule.severity == Severity.WARNING) ValidationStatus.WARN else ValidationStatus.FAIL) to violationReason
+        }
+        return if (insufficient) ValidationStatus.SKIPPED to "Insufficient data to complete evaluation"
+        else ValidationStatus.PASS to "Rule conditions are satisfied"
     }
 
     private fun unexecuted(rule: RuleSpec, reason: String) =
         RuleResult(rule.id, rule.type, ValidationStatus.SKIPPED, rule.severity,
-            reason = reason, code = "NOT_EXECUTED")
+            expected = expectedOptions(rule), reason = reason, code = "NOT_EXECUTED")
 
     private fun resolveParameters(suite: SuiteSpec, values: Map<String, Any?>): Map<String, BoundValue> {
         if (suite.parameters.keys != values.keys) {
