@@ -1,0 +1,159 @@
+schemaVersion: 1
+suites:
+  - id: quality-rules
+    dataSource: metrics
+    dataset:
+      relation: {schema: analytics, name: quality_issues}
+    checks:
+      - id: column-present
+        type: column_exists
+        column: metric_value
+      - id: schema-present
+        type: required_columns
+        columns: [series_id, observed_at, metric_value, metric_low, metric_high]
+      - id: row-volume
+        type: row_count_between
+        min: 1
+        max: 100
+      - id: volume-per-series
+        type: grouped_row_count_between
+        groupBy: [series_id]
+        min: 1
+        max: 10
+      - id: required-value
+        type: not_null
+        column: metric_value
+        sampleLimit: 3
+        sampleColumns: [series_id, observed_at]
+      - id: null-ratio
+        type: null_ratio_between
+        column: metric_value
+        max: 0.05
+      - id: acceptable-range
+        type: values_between
+        column: metric_value
+        min: 0
+        max: 200
+        lowerInclusive: true
+        upperInclusive: true
+        nullPolicy: ignore
+        maxFailures: 0
+        maxFailureRatio: 0.01
+      - id: known-series
+        type: values_in_set
+        column: series_id
+        values: ["A", "B"]
+      - id: ordered-domain
+        type: column_pair_comparison
+        left: metric_low
+        right: metric_high
+        op: le
+      - id: unique-series
+        type: unique
+        column: series_id
+        severity: warning
+      - id: unique-observation
+        type: compound_unique
+        columns: [series_id, observed_at]
+      - id: mean-value
+        type: aggregate_between
+        aggregate: avg
+        column: metric_value
+        groupBy: [series_id]
+        min: 0
+        max: 200
+
+  - id: temporal-rules
+    dataSource: metrics
+    consistency: snapshot
+    dataset:
+      relation: {schema: analytics, name: observations}
+    parameters:
+      windowStart: {type: instant}
+      windowEnd: {type: instant}
+    scope:
+      timestampColumn: observed_at
+      from: {parameter: windowStart}
+      toExclusive: {parameter: windowEnd}
+      zone: UTC
+    checks:
+      - id: current-data
+        type: freshness
+        column: observed_at
+        maxAge: PT1H
+        futureTolerance: PT0S
+      - id: hourly-coverage
+        type: required_time_buckets
+        timestampColumn: observed_at
+        bucket: hour
+      - id: moving-average
+        type: rolling_mean_deviation
+        column: metric_value
+        partitionBy: [series_id]
+        orderBy: [observed_at]
+        previousRows: 3
+        minBaselineSamples: 3
+        thresholdPercent: 20
+        direction: both
+        zeroBaselinePolicy: skip
+        severity: warning
+      - id: period-average
+        type: previous_period_change
+        aggregate: avg
+        column: metric_value
+        groupBy: [series_id]
+        thresholdPercent: 20
+        direction: both
+        missingBaselinePolicy: skip
+        zeroBaselinePolicy: absolute
+        absoluteTolerance: 10
+
+  - id: native-rule
+    dataSource: metrics
+    consistency: statement
+    dataset:
+      relation: {schema: analytics, name: quality_issues}
+    parameters:
+      windowStart: {type: instant}
+      windowEnd: {type: instant}
+    checks:
+      - id: unexpected-domain-rows
+        type: unexpected_rows
+        platform: h2
+        effectiveTarget: analytics.quality_issues
+        scopeApplication: custom
+        bind: [windowStart, windowEnd]
+        sql: |
+          SELECT series_id, observed_at, metric_value
+          FROM analytics.quality_issues
+          WHERE observed_at >= ? AND observed_at < ?
+          AND (metric_low > metric_high OR metric_value < metric_low OR metric_value > metric_high)
+        sampleLimit: 3
+        sampleColumns: [series_id, observed_at]
+
+  - id: query-dataset
+    dataSource: metrics
+    consistency: statement
+    dataset:
+      query:
+        platform: h2
+        sql: |
+          SELECT series_id, observed_at, metric_value
+          FROM analytics.observations
+          WHERE observed_at < ?
+        bind: [windowEnd]
+    parameters:
+      windowStart: {type: instant}
+      windowEnd: {type: instant}
+    scope:
+      timestampColumn: observed_at
+      from: {parameter: windowStart}
+      toExclusive: {parameter: windowEnd}
+      zone: UTC
+    checks:
+      - id: projected-row-volume
+        type: row_count_between
+        min: 1
+      - id: projected-unique-key
+        type: compound_unique
+        columns: [series_id, observed_at]

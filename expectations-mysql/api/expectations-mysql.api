@@ -1,0 +1,5 @@
+public final class io/github/kdataexpectations/mysql/MysqlAdapter : io/github/kdataexpectations/jdbc/JdbcAdapter {
+	public fun <init> (Ljavax/sql/DataSource;ZLkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Ljavax/sql/DataSource;ZLkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+

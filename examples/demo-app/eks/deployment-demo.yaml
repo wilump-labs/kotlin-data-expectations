@@ -1,0 +1,27 @@
+# Illustrative host application wiring. Replace image with the host application's image.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: expectations-host
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: expectations-host}
+  template:
+    metadata:
+      labels: {app: expectations-host}
+    spec:
+      containers:
+        - name: host
+          image: your-host-image:0.1
+          env:
+            - name: DATA_EXPECTATIONS_CONFIG_PATH
+              value: /etc/data-expectations/expectations.yaml
+          volumeMounts:
+            - name: expectations-config
+              mountPath: /etc/data-expectations
+              readOnly: true
+      volumes:
+        - name: expectations-config
+          configMap:
+            name: expectations-demo-config

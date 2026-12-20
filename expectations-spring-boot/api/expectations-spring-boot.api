@@ -1,0 +1,12 @@
+public final class io/github/kdataexpectations/spring/ExpectationsAutoConfiguration {
+	public fun <init> ()V
+	public final fun expectationsValidator (Lio/github/kdataexpectations/core/DataSourceRegistry;Lio/github/kdataexpectations/core/RuleRegistry;Lio/github/kdataexpectations/core/ConfigSource;)Lio/github/kdataexpectations/core/Validator;
+}
+
+public final class io/github/kdataexpectations/spring/ExpectationsConfigAutoConfiguration {
+	public fun <init> ()V
+	public final fun expectationsConfigSource (Lorg/springframework/core/env/Environment;)Lio/github/kdataexpectations/core/ConfigSource;
+	public final fun expectationsRuleRegistry (Lorg/springframework/beans/factory/ObjectProvider;)Lio/github/kdataexpectations/core/RuleRegistry;
+	public final fun expectationsSourceRegistry (Ljava/util/Map;)Lio/github/kdataexpectations/core/DataSourceRegistry;
+}
+

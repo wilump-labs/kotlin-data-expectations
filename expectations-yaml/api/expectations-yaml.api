@@ -1,0 +1,12 @@
+public final class io/github/kdataexpectations/yaml/YamlConfigParser {
+	public static final field INSTANCE Lio/github/kdataexpectations/yaml/YamlConfigParser;
+	public static final field MAX_CONFIG_BYTES I
+	public final fun digest ([B)Ljava/lang/String;
+	public final fun parse ([B)Lio/github/kdataexpectations/core/ConfigSnapshot;
+}
+
+public final class io/github/kdataexpectations/yaml/YamlFileConfigSource : io/github/kdataexpectations/core/ConfigSource {
+	public fun <init> (Ljava/nio/file/Path;)V
+	public fun load (Lkotlin/jvm/functions/Function1;)Lio/github/kdataexpectations/core/ConfigLoad;
+}
+

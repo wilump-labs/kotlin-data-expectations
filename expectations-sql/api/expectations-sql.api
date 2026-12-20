@@ -1,0 +1,67 @@
+public final class io/github/kdataexpectations/sql/BuiltInRules {
+	public static final field INSTANCE Lio/github/kdataexpectations/sql/BuiltInRules;
+	public final fun providers ()Ljava/util/List;
+}
+
+public final class io/github/kdataexpectations/sql/H2Dialect : io/github/kdataexpectations/sql/SqlDialect {
+	public static final field INSTANCE Lio/github/kdataexpectations/sql/H2Dialect;
+	public fun decodeExactText (Ljava/lang/String;)Ljava/lang/String;
+	public fun exactText (Ljava/lang/String;)Ljava/lang/String;
+	public fun getId ()Ljava/lang/String;
+	public fun nullSafeEqual (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+	public fun quoteIdentifier (Ljava/lang/String;)Ljava/lang/String;
+	public fun relation (Lio/github/kdataexpectations/core/RelationRef;)Ljava/lang/String;
+	public fun timestampParameter ()Ljava/lang/String;
+}
+
+public final class io/github/kdataexpectations/sql/MysqlDialect : io/github/kdataexpectations/sql/SqlDialect {
+	public static final field INSTANCE Lio/github/kdataexpectations/sql/MysqlDialect;
+	public fun decodeExactText (Ljava/lang/String;)Ljava/lang/String;
+	public fun exactText (Ljava/lang/String;)Ljava/lang/String;
+	public fun getId ()Ljava/lang/String;
+	public fun nullSafeEqual (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+	public fun quoteIdentifier (Ljava/lang/String;)Ljava/lang/String;
+	public fun relation (Lio/github/kdataexpectations/core/RelationRef;)Ljava/lang/String;
+	public fun timestampParameter ()Ljava/lang/String;
+}
+
+public final class io/github/kdataexpectations/sql/NativeSqlPolicy {
+	public static final field INSTANCE Lio/github/kdataexpectations/sql/NativeSqlPolicy;
+	public final fun parameterCount (Ljava/lang/String;)I
+	public final fun validate (Ljava/lang/String;)V
+}
+
+public final class io/github/kdataexpectations/sql/SqlColumnKind : java/lang/Enum {
+	public static final field APPROX_NUMBER Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field BOOLEAN Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field DATE Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field EXACT_NUMBER Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field LOCAL_DATE_TIME Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field OTHER Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field TEXT Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static final field TIMESTAMP Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/kdataexpectations/sql/SqlColumnKind;
+	public static fun values ()[Lio/github/kdataexpectations/sql/SqlColumnKind;
+}
+
+public final class io/github/kdataexpectations/sql/SqlCompiler {
+	public fun <init> (Lio/github/kdataexpectations/sql/SqlDialect;)V
+	public final fun compile (Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;)Lio/github/kdataexpectations/core/CompiledPlan;
+	public static synthetic fun compile$default (Lio/github/kdataexpectations/sql/SqlCompiler;Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;ILjava/lang/Object;)Lio/github/kdataexpectations/core/CompiledPlan;
+}
+
+public abstract interface class io/github/kdataexpectations/sql/SqlDialect {
+	public abstract fun decodeExactText (Ljava/lang/String;)Ljava/lang/String;
+	public abstract fun exactText (Ljava/lang/String;)Ljava/lang/String;
+	public abstract fun getId ()Ljava/lang/String;
+	public abstract fun nullSafeEqual (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+	public abstract fun quoteIdentifier (Ljava/lang/String;)Ljava/lang/String;
+	public abstract fun relation (Lio/github/kdataexpectations/core/RelationRef;)Ljava/lang/String;
+	public abstract fun timestampParameter ()Ljava/lang/String;
+}
+
+public final class io/github/kdataexpectations/sql/SqlDialect$DefaultImpls {
+	public static fun relation (Lio/github/kdataexpectations/sql/SqlDialect;Lio/github/kdataexpectations/core/RelationRef;)Ljava/lang/String;
+}
+

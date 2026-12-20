@@ -1,0 +1,13 @@
+public abstract class io/github/kdataexpectations/jdbc/JdbcAdapter : io/github/kdataexpectations/core/DataPlatformAdapter {
+	public fun <init> (Ljavax/sql/DataSource;Lio/github/kdataexpectations/sql/SqlDialect;Lio/github/kdataexpectations/core/AdapterDescriptor;ZLkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Ljavax/sql/DataSource;Lio/github/kdataexpectations/sql/SqlDialect;Lio/github/kdataexpectations/core/AdapterDescriptor;ZLkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	protected abstract fun configureSession (Ljava/sql/Connection;Lio/github/kdataexpectations/core/ExecutionRequest;Lkotlin/jvm/functions/Function0;)Lkotlin/jvm/functions/Function0;
+	protected abstract fun consistencyDetails (Lio/github/kdataexpectations/core/ConsistencyMode;)Ljava/lang/String;
+	public final fun getDescriptor ()Lio/github/kdataexpectations/core/AdapterDescriptor;
+	public final fun open (Lio/github/kdataexpectations/core/ExecutionRequest;)Lio/github/kdataexpectations/core/RunContext;
+	protected fun snapshotGuard (Ljava/sql/Connection;Lio/github/kdataexpectations/core/RelationRef;)Lkotlin/jvm/functions/Function0;
+	public final fun validateConfiguration (Lio/github/kdataexpectations/core/SuiteSpec;)V
+	protected fun validateRelation (Lio/github/kdataexpectations/core/RelationRef;)V
+	protected abstract fun verifySnapshotRelation (Ljava/sql/Connection;Lio/github/kdataexpectations/core/RelationRef;I)V
+}
+

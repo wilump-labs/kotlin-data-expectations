@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: expectations-demo-config
+data:
+  expectations.yaml: |
+    schemaVersion: 1
+    suites:
+      - id: daily
+        dataSource: metrics
+        consistency: snapshot
+        dataset:
+          relation: {schema: analytics, name: observations}
+        parameters:
+          windowStart: {type: instant}
+          windowEnd: {type: instant}
+        scope:
+          timestampColumn: observed_at
+          from: {parameter: windowStart}
+          toExclusive: {parameter: windowEnd}
+          zone: UTC
+        checks:
+          - id: moving-average-deviation
+            type: rolling_mean_deviation
+            column: metric_value
+            partitionBy: [series_id]
+            orderBy: [observed_at]
+            previousRows: 3
+            thresholdPercent: 20
+            severity: warning

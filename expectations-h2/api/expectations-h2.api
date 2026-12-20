@@ -1,0 +1,6 @@
+public final class io/github/kdataexpectations/h2/H2Adapter : io/github/kdataexpectations/jdbc/JdbcAdapter {
+	public static final field H2_SNAPSHOT_ISOLATION I
+	public fun <init> (Ljavax/sql/DataSource;ZLkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Ljavax/sql/DataSource;ZLkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+

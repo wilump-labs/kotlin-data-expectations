@@ -1,0 +1,56 @@
+name: Verify
+on:
+  push:
+  pull_request:
+jobs:
+  unit-contract:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        java: ['17', '21']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
+  mysql-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew :expectations-mysql:integrationTest
+  demo-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew :examples:demo-app:packagedSmokeTest
+      - run: docker compose -f examples/demo-app/compose.yaml up -d --wait
+      - run: |
+          java -jar examples/demo-app/build/libs/expectations-demo.jar --spring.profiles.active=mysql --demo.scenario=invalid --demo.report-path=mysql-demo-report.json
+          jq -e '.reports[] | select(.suiteId == "daily" and .status == "WARN" and .platform == "mysql")' mysql-demo-report.json
+      - if: always()
+        run: docker compose -f examples/demo-app/compose.yaml down
+  package-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew build publishToMavenLocal
+      - run: ./gradlew -p verification/consumer-smoke run verifyIsolation
+      - run: ./gradlew -p verification/consumer-smoke -PuseComposite=true run verifyIsolation

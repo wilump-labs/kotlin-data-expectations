@@ -1,0 +1,9 @@
+scenario,suite,rule,metric,value
+valid,daily,moving-average-deviation,maxDeviationPercent,10
+valid,zero-history,moving-average-deviation,maxDeviationPercent,10
+invalid,daily,moving-average-deviation,maxDeviationPercent,20
+invalid,quality,unique-observation,duplicateRows,2
+invalid,quality,unique-observation,duplicateGroups,1
+invalid,quality,unique-observation,excessRows,1
+insufficient-history,daily,moving-average-deviation,insufficientHistoryCount,1
+insufficient-history,zero-history,moving-average-deviation,undefinedBaselineCount,1
