@@ -1,0 +1,106 @@
+services:
+  object-store:
+    image: chrislusf/seaweedfs:4.05
+    command: ["mini", "-dir=/data", "-ip=object-store", "-ip.bind=0.0.0.0"]
+    environment: &warehouse-credentials
+      AWS_ACCESS_KEY_ID: fixture-access
+      AWS_SECRET_ACCESS_KEY: fixture-secret
+      AWS_REGION: us-east-1
+      NO_PROXY: &fixture-no-proxy localhost,127.0.0.1,::1,object-store,iceberg-rest
+      no_proxy: *fixture-no-proxy
+    tmpfs:
+      - /data
+
+  warehouse:
+    image: amazon/aws-cli:2.27.41
+    depends_on:
+      - object-store
+    environment:
+      <<: *warehouse-credentials
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_MAX_ATTEMPTS: "2"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        attempt=0
+        aws_s3api() {
+          aws --endpoint-url http://object-store:8333 --region us-east-1 --cli-connect-timeout 3 --cli-read-timeout 3 s3api "$$@"
+        }
+        until aws_s3api list-buckets >/dev/null 2>&1; do
+          attempt=$$((attempt+1))
+          if [ "$$attempt" -ge 30 ]; then aws_s3api list-buckets; exit 1; fi
+          sleep 2
+        done
+        if ! aws_s3api head-bucket --bucket warehouse >/dev/null 2>&1; then
+          aws_s3api create-bucket --bucket warehouse
+        fi
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.0
+    depends_on:
+      warehouse:
+        condition: service_completed_successfully
+    environment:
+      <<: *warehouse-credentials
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://object-store:8333
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+
+  trino:
+    image: trinodb/trino:477
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+    environment:
+      NO_PROXY: *fixture-no-proxy
+      no_proxy: *fixture-no-proxy
+    healthcheck:
+      start_period: 60s
+    ports:
+      - target: 8080
+        host_ip: 127.0.0.1
+    configs:
+      - source: trino-server
+        target: /etc/trino/config.properties
+      - source: iceberg-catalog
+        target: /etc/trino/catalog/iceberg.properties
+      - source: access-control
+        target: /etc/trino/access-control.properties
+      - source: access-rules
+        target: /etc/trino/access-rules.json
+
+configs:
+  trino-server:
+    content: |
+      coordinator=true
+      node-scheduler.include-coordinator=true
+      http-server.http.port=8080
+      discovery.uri=http://localhost:8080
+      catalog.management=static
+      deprecated.legacy-arithmetic-decimal-operators=true
+  iceberg-catalog:
+    content: |
+      connector.name=iceberg
+      iceberg.catalog.type=rest
+      iceberg.rest-catalog.uri=http://iceberg-rest:8181
+      iceberg.rest-catalog.warehouse=s3://warehouse/
+      fs.native-s3.enabled=true
+      s3.endpoint=http://object-store:8333
+      s3.region=us-east-1
+      s3.path-style-access=true
+      s3.aws-access-key=fixture-access
+      s3.aws-secret-key=fixture-secret
+  access-control:
+    content: |
+      access-control.name=file
+      security.config-file=/etc/trino/access-rules.json
+  access-rules:
+    content: |
+      {
+        "catalogs": [
+          {"user": "fixture_admin", "allow": "all"},
+          {"user": "fixture_reader", "catalog": "(iceberg|system)", "allow": "read-only"},
+          {"allow": "none"}
+        ]
+      }

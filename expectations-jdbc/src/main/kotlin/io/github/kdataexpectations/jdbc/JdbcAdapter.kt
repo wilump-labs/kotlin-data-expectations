@@ -12,7 +12,10 @@ import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.sql.ResultSetMetaData
 import java.sql.SQLException
+import java.sql.SQLNonTransientConnectionException
+import java.sql.SQLRecoverableException
 import java.sql.SQLTimeoutException
+import java.sql.SQLTransientConnectionException
 import java.sql.Timestamp
 import java.sql.Types
 import java.time.Instant
@@ -135,10 +138,12 @@ abstract class JdbcAdapter(
             }
             guard()
             remainingStatementTimeout(request, started)
+            val platformVersion = connection.metaData.databaseProductVersion
+            remainingStatementTimeout(request, started)
             val evidence = ConsistencyEvidence(request.suite.consistency, consistencyDetails(request.suite.consistency))
             return JdbcRunContext(
                 connection, original, resetSession, evidence, compiler, columnTypes,
-                descriptor.platform, connection.metaData.databaseProductVersion,
+                descriptor.platform, platformVersion,
                 discardConnection, guard,
                 validateOperation = { operation ->
                     if (operation.request != request) {
@@ -177,9 +182,7 @@ abstract class JdbcAdapter(
                 }
                 exception.addSuppressed(cleanup)
             }
-            if (exception is SQLException) throw sqlFailure(
-                if (isTimeout(exception)) "CANCEL_UNCONFIRMED" else "QUERY_ERROR", exception
-            )
+            if (exception is SQLException) throw queryFailure(exception)
             throw exception
         }
     }
@@ -344,7 +347,7 @@ private class JdbcRunContext(
     private val verifyConsistency: () -> Unit,
     private val validateOperation: (PlanOperation) -> Unit,
     private val nativeAllowed: Boolean,
-) : RunContext {
+) : SnapshotBatchRunContext {
     override val budgetEvidence: String =
         "Cooperative JDBC statement timeout; acquisition/network/terminal guarantees depend on host driver and pool. " +
             "Unconfirmed cancellation requires connection disposal."
@@ -362,6 +365,15 @@ private class JdbcRunContext(
         }
         synchronized(issued) { issued[query] = true }
         return query
+    }
+
+    override fun compileBatch(operations: List<PlanOperation>): CompiledBatch? {
+        if (platform != "h2" && platform != "mysql") return null
+        ensureUsable()
+        operations.forEach(validateOperation)
+        val batch = compiler.compileBatch(operations, columnTypes) ?: return null
+        synchronized(issued) { issued[batch.query] = true }
+        return batch
     }
 
     override fun start(query: CompiledPlan, budget: RemainingBudget): ExecutionHandle {
@@ -391,12 +403,21 @@ private class JdbcRunContext(
             synchronized(active) { active.add(handle) }
             return handle
         } catch (exception: SQLException) {
-            runCatching { statement?.close() }
-            if (isConnectionFailure(exception)) damaged.set(true)
-            throw sqlFailure("QUERY_ERROR", exception)
+            if (isTimeout(exception) || isConnectionFailure(exception)) damaged.set(true)
+            if (isTimeout(exception)) runCatching { statement?.cancel() }
+            closeFailedStatement(statement)
+            throw queryFailure(exception)
         } catch (exception: Throwable) {
-            runCatching { statement?.close() }
+            closeFailedStatement(statement)
             throw exception
+        }
+    }
+
+    private fun closeFailedStatement(statement: PreparedStatement?) {
+        try {
+            statement?.close()
+        } catch (_: SQLException) {
+            damaged.set(true)
         }
     }
 
@@ -404,7 +425,16 @@ private class JdbcRunContext(
         if (closed.get() || damaged.get()) {
             throw ValidationException("CONNECTION_ERROR", "Validation context is no longer usable")
         }
-        verifyConsistency()
+        verifyRunConsistency()
+    }
+
+    private fun verifyRunConsistency() {
+        try {
+            verifyConsistency()
+        } catch (exception: SQLException) {
+            if (isTimeout(exception) || isConnectionFailure(exception)) damaged.set(true)
+            throw queryFailure(exception)
+        }
     }
 
     override fun close() {
@@ -414,7 +444,7 @@ private class JdbcRunContext(
             runCatching { handle.close() }.onFailure { damaged.set(true) }
         }
         synchronized(issued) { issued.clear() }
-        val drift = if (damaged.get()) null else runCatching(verifyConsistency).exceptionOrNull()
+        val drift = if (damaged.get()) null else runCatching(::verifyRunConsistency).exceptionOrNull()
         try {
             releaseConnection(connection, original, resetSession, damaged.get(), discardConnection)
         } catch (cleanup: Throwable) {
@@ -452,12 +482,25 @@ private class JdbcHandle(
             throw ValidationException("TIMEOUT", "Validation deadline exhausted")
         }
         val startedAt = System.nanoTime()
+        fun millisLeft() = budget.remainingMillis - (System.nanoTime() - startedAt) / 1_000_000
+        fun checkBeforeExecution() {
+            if (cancelRequested.get()) {
+                state.set(TerminalStatus.CANCELLED)
+                throw ValidationException("CANCELLED", "Validation execution was cancelled")
+            }
+            if (millisLeft() <= 0) {
+                state.set(TerminalStatus.FAILED)
+                throw ValidationException("TIMEOUT", "Validation deadline exhausted before query execution")
+            }
+        }
         try {
             verifyConsistency()
-            statement.queryTimeout = effectiveTimeout(budget)
+            checkBeforeExecution()
+            statement.queryTimeout = effectiveTimeout(budget.copy(remainingMillis = millisLeft()))
+            checkBeforeExecution()
             val outcome = statement.executeQuery().use { result ->
                 readResult(result, shape, platform) {
-                    if (cancelRequested.get() || (System.nanoTime() - startedAt) / 1_000_000 >= budget.remainingMillis) {
+                    if (cancelRequested.get() || millisLeft() <= 0) {
                         requestCancel()
                         onDamaged()
                         state.set(TerminalStatus.UNKNOWN)
@@ -465,12 +508,11 @@ private class JdbcHandle(
                     }
                 }
             }
-            if ((System.nanoTime() - startedAt) / 1_000_000 >= budget.remainingMillis) {
-                state.set(TerminalStatus.SUCCEEDED)
+            if (millisLeft() > 0) verifyConsistency()
+            state.set(TerminalStatus.SUCCEEDED)
+            if (millisLeft() <= 0) {
                 throw ValidationException("TIMEOUT", "Validation deadline exhausted after query completion")
             }
-            verifyConsistency()
-            state.set(TerminalStatus.SUCCEEDED)
             return outcome
         } catch (exception: SQLException) {
             val timedOut = isTimeout(exception)
@@ -481,11 +523,7 @@ private class JdbcHandle(
             } else {
                 state.set(TerminalStatus.FAILED)
             }
-            throw sqlFailure(when {
-                timedOut || cancelRequested.get() -> "CANCEL_UNCONFIRMED"
-                isConnectionFailure(exception) -> "CONNECTION_ERROR"
-                else -> "QUERY_ERROR"
-            }, exception)
+            throw queryFailure(exception, cancelRequested.get())
         } catch (exception: Throwable) {
             state.compareAndSet(TerminalStatus.RUNNING, TerminalStatus.FAILED)
             throw exception
@@ -494,7 +532,7 @@ private class JdbcHandle(
 
     override fun requestCancel(): Boolean {
         if (state.get() !in setOf(TerminalStatus.RUNNING, TerminalStatus.UNKNOWN)) return false
-        cancelRequested.set(true)
+        if (!cancelRequested.compareAndSet(false, true)) return false
         return try {
             statement.cancel()
             true
@@ -562,17 +600,24 @@ private fun bind(statement: PreparedStatement, index: Int, bound: BoundValue) {
 }
 
 private fun readResult(result: ResultSet, shape: ResultShape, platform: String, checkpoint: () -> Unit): QueryResult {
+    checkpoint()
     val metadata = result.metaData
     val columns = columnLabels(metadata)
-    if (shape == ResultShape.METADATA) return QueryResult(emptyList(), columns)
+    if (shape == ResultShape.METADATA) {
+        checkpoint()
+        return QueryResult(emptyList(), columns)
+    }
     val rows = mutableListOf<Map<String, Any?>>()
     var textChars = 0L
-    while (result.next()) {
+    while (true) {
+        checkpoint()
+        if (!result.next()) break
         checkpoint()
         if (rows.size >= MAX_RESULT_ROWS || (rows.size + 1L) * columns.size > MAX_RESULT_CELLS) {
             throw ValidationException("RESULT_LIMIT_EXCEEDED", "Query result contains too many rows or cells")
         }
         rows.add(columns.mapIndexed { index, column ->
+            checkpoint()
             val value = decode(result, metadata, index + 1, platform)
             if (value is String) {
                 textChars += value.length
@@ -629,11 +674,20 @@ private fun normalize(value: Any?): Any? = when (value) {
     else -> throw ValidationException("UNSUPPORTED_TYPE", "Unsupported JDBC result type")
 }
 
-private fun isConnectionFailure(exception: SQLException): Boolean = exception.sqlState?.startsWith("08") == true
+private fun isConnectionFailure(exception: SQLException): Boolean =
+    exception.sqlState?.startsWith("08") == true || exception is SQLNonTransientConnectionException ||
+        exception is SQLTransientConnectionException || exception is SQLRecoverableException
 
 private fun isTimeout(exception: SQLException): Boolean =
     exception is SQLTimeoutException || exception.sqlState in setOf("HYT00", "HYT01", "57014", "70100") ||
         exception.errorCode in setOf(1317, 3024, 57014)
+
+private fun queryFailure(exception: SQLException, cancelRequested: Boolean = false): ValidationException =
+    sqlFailure(when {
+        cancelRequested || isTimeout(exception) -> "CANCEL_UNCONFIRMED"
+        isConnectionFailure(exception) -> "CONNECTION_ERROR"
+        else -> "QUERY_ERROR"
+    }, exception)
 
 private fun sqlFailure(code: String, exception: SQLException): ValidationException {
     val state = exception.sqlState?.takeIf { it.matches(Regex("[A-Za-z0-9]{5}")) } ?: "unknown"

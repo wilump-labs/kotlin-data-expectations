@@ -15,12 +15,30 @@ import java.time.temporal.ChronoUnit
 class SqlCompiler(private val dialect: SqlDialect) {
     fun compile(op: PlanOperation, columnTypes: Map<String, SqlColumnKind> = emptyMap()): CompiledPlan =
         Compilation(dialect, op, columnTypes).compile()
+
+    /** Supplies the column labels whose SQL types use integral arithmetic. */
+    fun compile(op: PlanOperation, columnTypes: Map<String, SqlColumnKind>, integralColumns: Set<String>): CompiledPlan =
+        Compilation(dialect, op, columnTypes, integralColumns).compile()
+
+    fun compileBatch(operations: List<PlanOperation>, columnTypes: Map<String, SqlColumnKind>): CompiledBatch? {
+        if (operations.size !in 2..SnapshotBatchRunContext.MAX_OPERATIONS) return null
+        val first = operations.first()
+        val suite = first.request.suite
+        if (suite.consistency != ConsistencyMode.SNAPSHOT || suite.dataset !is DatasetRef.Relation ||
+            operations.any { it.native != null || it.request != first.request }) return null
+        return try {
+            Compilation(dialect, first, columnTypes).compileBatch(operations)
+        } catch (_: ValidationException) {
+            null // Standalone compilation reports invalid options and column types against the offending rule.
+        }
+    }
 }
 
 private class Compilation(
     private val dialect: SqlDialect,
     op: PlanOperation,
     private val columnTypes: Map<String, SqlColumnKind>,
+    private val integralColumns: Set<String> = emptySet(),
 ) {
     private val rule = op.rule
     private val request = op.request
@@ -81,6 +99,74 @@ private class Compilation(
         }
         val shape = if (type == RuleType.COLUMN_EXISTS || type == RuleType.REQUIRED_COLUMNS) ResultShape.METADATA else ResultShape.ROWS
         return CompiledPlan(sql, bindings.toList(), shape, nativeSql = nativeDataset || type == RuleType.UNEXPECTED_ROWS)
+    }
+
+    fun compileBatch(operations: List<PlanOperation>): CompiledBatch? {
+        val scopeSql = scoped()
+        val aggregates = linkedMapOf<String, String>()
+        val projections = mutableListOf<String>()
+        val ruleColumns = operations.mapIndexed { index, operation ->
+            val compiler = Compilation(dialect, operation, columnTypes)
+            val fields = compiler.batchFields { expression ->
+                aggregates.getOrPut(expression) { "dq_metric_${aggregates.size}" }
+            } ?: return null
+            bindings.addAll(compiler.bindings)
+            fields.entries.associate { (metric, expression) ->
+                val label = "dq_batch_${index}_$metric"
+                projections.add("$expression AS ${q(label)}")
+                label to metric
+            }
+        }
+        val metrics = aggregates.entries.joinToString(", ") { (expression, alias) -> "$expression AS $alias" }
+        val sql = """
+            $scopeSql, ${cte("metrics")} AS (SELECT $metrics FROM ${cte("data")})
+            SELECT ${projections.joinToString(", ")}
+            FROM ${cte("metrics")}
+        """.trimIndent()
+        return CompiledBatch(CompiledPlan(sql, bindings.toList()), ruleColumns)
+    }
+
+    private fun batchFields(metric: (String) -> String): Map<String, String>? {
+        val type = RuleType.forId(rule.type)
+        if (!options.supportsMetricBatch(type)) return null
+        options.validate(type)
+        validateColumns(type)
+        return when (type) {
+            RuleType.ROW_COUNT -> {
+                val count = metric("COUNT(*)")
+                mapOf("dq_target" to count, "dq_observed" to count,
+                    "dq_violations" to "CASE WHEN ${bounded(count)} THEN 0 ELSE 1 END")
+            }
+            RuleType.NOT_NULL -> {
+                val count = metric("COUNT(*)")
+                val nulls = metric(sum("${q(options.identifier("column"))} IS NULL"))
+                mapOf("dq_target" to count, "dq_eligible" to count, "dq_violations" to nulls,
+                    "dq_null_count" to nulls, "dq_no_data" to "CASE WHEN $count = 0 THEN 1 ELSE 0 END")
+            }
+            RuleType.NULL_RATIO -> {
+                val count = metric("COUNT(*)")
+                val nulls = metric(sum("${q(options.identifier("column"))} IS NULL"))
+                mapOf("dq_target" to count, "dq_null_count" to nulls,
+                    "dq_observed" to nullRatioValue(nulls, count),
+                    "dq_violations" to "CASE WHEN $count = 0 OR (${nullRatioTest(nulls, count)}) THEN 0 ELSE 1 END",
+                    "dq_no_data" to "CASE WHEN $count = 0 THEN 1 ELSE 0 END")
+            }
+            RuleType.AGGREGATE -> {
+                val function = options.aggregate().uppercase(java.util.Locale.ROOT)
+                val columnName = options.optionalString("column")
+                if (function != "COUNT" && columnName?.let(::kind) != SqlColumnKind.EXACT_NUMBER) return null
+                val column = columnName?.let(::q) ?: "*"
+                val value = metric("$function($column)")
+                val test = if (function == "AVG") averageTest(metric("SUM($column)"), metric("COUNT($column)"))
+                else bounded(value)
+                val hasValue = "CASE WHEN $value IS NULL THEN 0 ELSE 1 END"
+                val noValue = "CASE WHEN $value IS NULL THEN 1 ELSE 0 END"
+                mapOf("dq_target" to "1", "dq_evaluated" to hasValue, "dq_skipped" to noValue,
+                    "dq_violations" to "CASE WHEN $value IS NULL OR ($test) THEN 0 ELSE 1 END",
+                    "dq_no_data" to noValue, "dq_observed" to value)
+            }
+            else -> null
+        }
     }
 
     private fun q(name: String) = dialect.quoteIdentifier(name)
@@ -186,10 +272,17 @@ private class Compilation(
         return "?"
     }
 
-    private fun time(value: Instant): String {
+    private fun decimalFactor(value: Any): String {
+        val parameter = p(value)
+        // An integral operand can make H2 round an untyped factor before multiplication.
+        // Portable rule validation already restricts factors to this exact decimal type.
+        return if (options.nativeSemantics) parameter else "CAST($parameter AS DECIMAL(38,9))"
+    }
+
+    private fun time(value: Instant, column: String): String {
         if (value.nano % 1_000 != 0) unsupported("Timestamp boundaries require microsecond precision")
         bindings.add(BoundValue(value))
-        return dialect.timestampParameter()
+        return if (dialect is SqlTypedTimestampDialect) dialect.timestampParameter(kind(column)) else dialect.timestampParameter()
     }
 
     private fun bindNative(sql: String, platform: String, names: List<String>) {
@@ -210,7 +303,7 @@ private class Compilation(
 
     private fun scopePredicate(scope: ResolvedScope = request.scope ?: throw ValidationException("INVALID_SCOPE", "Rule requires a time scope")): String {
         val column = q(scope.timestampColumn)
-        return "$column >= ${time(scope.from)} AND $column < ${time(scope.toExclusive)}"
+        return "$column >= ${time(scope.from, scope.timestampColumn)} AND $column < ${time(scope.toExclusive, scope.timestampColumn)}"
     }
 
     private fun raw(): String = "WITH ${cte("raw")} AS (SELECT * FROM ${source()})"
@@ -282,21 +375,26 @@ private class Compilation(
     private fun nullRatio(): String {
         val prefix = scoped()
         val column = q(options.identifier("column"))
-        val bounds = mutableListOf<String>()
-        options.options["min"]?.let { bounds += "dq_null_count >= ${p(it)} * dq_target" }
-        options.options["max"]?.let { bounds += "dq_null_count <= ${p(it)} * dq_target" }
         return """
             $prefix,
             ${cte("values")} AS (
                 SELECT COUNT(*) AS dq_target, ${sum("$column IS NULL")} AS dq_null_count FROM ${cte("data")}
             )
             SELECT dq_target, dq_null_count,
-                CAST(dq_null_count AS DECIMAL(38,18)) / NULLIF(dq_target, 0) AS dq_observed,
-                CASE WHEN dq_target = 0 OR (${bounds.joinToString(" AND ")}) THEN 0 ELSE 1 END AS dq_violations,
+                ${nullRatioValue("dq_null_count", "dq_target")} AS dq_observed,
+                CASE WHEN dq_target = 0 OR (${nullRatioTest("dq_null_count", "dq_target")}) THEN 0 ELSE 1 END AS dq_violations,
                 CASE WHEN dq_target = 0 THEN 1 ELSE 0 END AS dq_no_data
             FROM ${cte("values")}
         """.trimIndent()
     }
+
+    private fun nullRatioValue(nulls: String, count: String): String =
+        "CAST($nulls AS DECIMAL(38,18)) / NULLIF($count, 0)"
+
+    private fun nullRatioTest(nulls: String, count: String): String = listOfNotNull(
+        options.options["min"]?.let { "$nulls >= ${decimalFactor(it)} * $count" },
+        options.options["max"]?.let { "$nulls <= ${decimalFactor(it)} * $count" },
+    ).joinToString(" AND ")
 
     private fun valuesBetween(): String {
         val prefix = scoped()
@@ -416,12 +514,8 @@ private class Compilation(
             columnName?.let(::kind) == SqlColumnKind.TEXT
         val expression = if (binary) dialect.exactText(column) else column
         val avgDetails = if (function == "AVG") ", SUM($column) AS dq_total, COUNT($column) AS dq_n" else ""
-        val test = if (function == "AVG") {
-            val tests = mutableListOf<String>()
-            options.options["min"]?.let { tests += "(dq_total >= ${p(it)} * dq_n)" }
-            options.options["max"]?.let { tests += "(dq_total <= ${p(it)} * dq_n)" }
-            tests.joinToString(" AND ")
-        } else bounded("dq_metric", binary = binary)
+        val test = if (function == "AVG") averageTest("dq_total", "dq_n")
+        else bounded("dq_metric", binary = binary)
         val observed = if (groups.isEmpty()) ", ${if (binary) dialect.decodeExactText("MAX(dq_metric)") else "MAX(dq_metric)"} AS dq_observed" else ""
         return """
             $prefix,
@@ -436,13 +530,19 @@ private class Compilation(
         """.trimIndent()
     }
 
+    private fun averageTest(total: String, count: String): String = listOfNotNull(
+        options.options["min"]?.let { "($total >= ${decimalFactor(it)} * $count)" },
+        options.options["max"]?.let { "($total <= ${decimalFactor(it)} * $count)" },
+    ).joinToString(" AND ")
+
     private fun freshness(): String {
         val prefix = scoped()
-        val column = q(options.identifier("column"))
+        val name = options.identifier("column")
+        val column = q(name)
         val instant = request.referenceTime.truncatedTo(ChronoUnit.MICROS)
-        val reference = time(instant)
-        val future = time(instant.plus(options.duration("futureTolerance", default = Duration.ZERO)))
-        val cutoff = time(instant.minus(options.duration("maxAge", positive = true)))
+        val reference = time(instant, name)
+        val future = time(instant.plus(options.duration("futureTolerance", default = Duration.ZERO)), name)
+        val cutoff = time(instant.minus(options.duration("maxAge", positive = true)), name)
         return """
             $prefix,
             ${cte("fresh")} AS (
@@ -465,7 +565,7 @@ private class Compilation(
         val boundaries = bucketBoundaries(scope, unit)
         val prefix = scoped()
         val expected = boundaries.zipWithNext().joinToString(" UNION ALL ") { (start, end) ->
-            "SELECT ${time(start)} AS dq_start, ${time(end)} AS dq_end"
+            "SELECT ${time(start, column)} AS dq_start, ${time(end, column)} AS dq_end"
         }
         val quotedCol = q(column)
         return """
@@ -497,7 +597,8 @@ private class Compilation(
     private fun rolling(): String {
         val previous = options.integer("previousRows", 1, 100_000)
         val minimum = options.integer("minBaselineSamples", 1, previous, previous)
-        val column = q(options.identifier("column"))
+        val amountColumn = options.identifier("column")
+        val column = q(amountColumn)
         val partitions = options.identifiers("partitionBy", required = false)
         val ordering = options.identifiers("orderBy")
         val partition = if (partitions.isEmpty()) "" else "PARTITION BY ${partitions.joinToString(", ") { groupKey(it) }} "
@@ -515,12 +616,13 @@ private class Compilation(
         val prefix = raw()
         val history = request.scope?.let { scope ->
             val timestamp = q(scope.timestampColumn)
-            ", ${cte("history")} AS (SELECT * FROM ${cte("raw")} WHERE $timestamp < ${time(scope.toExclusive)} OR $timestamp IS NULL)"
+            ", ${cte("history")} AS (SELECT * FROM ${cte("raw")} WHERE $timestamp < ${time(scope.toExclusive, scope.timestampColumn)} OR $timestamp IS NULL)"
         }.orEmpty()
         val historySource = if (history.isEmpty()) "${cte("raw")}" else "${cte("history")}"
         val target = request.scope?.let(::scopePredicate) ?: "1 = 1"
         val delta = "(dq_value * dq_samples - dq_baseline)"
         val verdict = anomalyVerdict(delta, "dq_baseline", "dq_value", "1")
+        val deviation = observedDeviation(delta, "dq_baseline", amountColumn in integralColumns)
         val ifNull = if (nullFails) "'VIOLATION'" else "'IGNORED'"
         return """
             $prefix$history,
@@ -550,7 +652,7 @@ private class Compilation(
                 ${sum("dq_state = 'VIOLATION'")} AS dq_violations,
                 CASE WHEN ${sum("dq_targeted = 1 AND dq_state <> 'IGNORED'")} = 0 THEN 1 ELSE 0 END AS dq_no_data,
                 MAX(CASE WHEN dq_targeted = 1 AND dq_samples >= $minimum
-                    THEN 100 * ABS($delta) / NULLIF(ABS(dq_baseline), 0) ELSE NULL END) AS dq_max_deviation_percent
+                    THEN $deviation ELSE NULL END) AS dq_max_deviation_percent
             FROM ${cte("flags")}
         """.trimIndent()
     }
@@ -573,9 +675,9 @@ private class Compilation(
         val aggregate = options.aggregate()
         val function = if (aggregate == "avg") "SUM" else aggregate.uppercase(java.util.Locale.ROOT)
         val prefix = raw()
-        val currentBoundary = time(scope.from)
-        val from = time(prior)
-        val to = time(scope.toExclusive)
+        val currentBoundary = time(scope.from, scope.timestampColumn)
+        val from = time(prior, scope.timestampColumn)
+        val to = time(scope.toExclusive, scope.timestampColumn)
         val currentExpression = "CASE WHEN dq_period = 1 THEN $column ELSE NULL END"
         val previousExpression = "CASE WHEN dq_period = 0 THEN $column ELSE NULL END"
         val currentDenom = if (aggregate == "avg") "COUNT($currentExpression)" else "1"
@@ -584,6 +686,7 @@ private class Compilation(
         val delta = "(dq_current * dq_previous_n - dq_previous * dq_current_n)"
         val baseline = "(dq_previous * dq_current_n)"
         val verdict = anomalyVerdict(delta, baseline, "dq_current", "dq_current_n")
+        val deviation = observedDeviation(delta, baseline, aggregate == "count" || inputColumn in integralColumns)
         return """
             $prefix,
             ${cte("periods")} AS (
@@ -617,9 +720,20 @@ private class Compilation(
                 ${sum("dq_current_rows = 0 AND dq_previous_rows > 0")} AS dq_missing_current,
                 CASE WHEN ${sum("dq_current_rows > 0 OR dq_previous_rows > 0")} = 0 THEN 1 ELSE 0 END AS dq_no_data,
                 MAX(CASE WHEN dq_current_rows > 0 AND dq_previous_rows > 0
-                    THEN 100 * ABS($delta) / NULLIF(ABS($baseline), 0) ELSE NULL END) AS dq_max_deviation_percent
+                    THEN $deviation ELSE NULL END) AS dq_max_deviation_percent
             FROM ${cte("flags")}
         """.trimIndent()
+    }
+
+    private fun observedDeviation(delta: String, baseline: String, integral: Boolean): String {
+        val percentage = when {
+            dialect.id == "h2" -> "CAST(100 AS DECIMAL(3,0))"
+            // A scaled numerator gives Trino a fractional quotient for integral inputs.
+            // DECIMAL inputs keep their native scale and integer headroom.
+            dialect.id == "trino" && integral -> "CAST(100 AS DECIMAL(15,12))"
+            else -> "100"
+        }
+        return "$percentage * ABS($delta) / NULLIF(ABS($baseline), 0)"
     }
 
     /**
@@ -636,9 +750,9 @@ private class Compilation(
         val zero = when (options.choice("zeroBaselinePolicy", setOf("skip", "fail", "absolute"), "skip")) {
             "skip" -> "'ZERO'"
             "fail" -> "'VIOLATION'"
-            else -> "CASE WHEN ${directionMagnitude(absolute)} >= ${p(options.decimal("absoluteTolerance"))} * $absoluteDenom THEN 'VIOLATION' ELSE 'PASS' END"
+            else -> "CASE WHEN ${directionMagnitude(absolute)} >= ${decimalFactor(options.decimal("absoluteTolerance"))} * $absoluteDenom THEN 'VIOLATION' ELSE 'PASS' END"
         }
-        val relative = "100 * ${directionMagnitude(delta)} >= ${p(options.decimal("thresholdPercent"))} * ABS($baseline)"
+        val relative = "100 * ${directionMagnitude(delta)} >= ${decimalFactor(options.decimal("thresholdPercent"))} * ABS($baseline)"
         return "CASE WHEN $baseline = 0 THEN $zero WHEN $relative THEN 'VIOLATION' ELSE 'PASS' END"
     }
 

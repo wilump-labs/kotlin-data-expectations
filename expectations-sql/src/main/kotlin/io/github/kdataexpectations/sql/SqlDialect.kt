@@ -19,6 +19,11 @@ interface SqlDialect {
         listOfNotNull(ref.catalog, ref.schema, ref.name).joinToString(".") { quoteIdentifier(it) }
 }
 
+/** Optional rendering for instant parameters whose SQL type depends on the temporal column. */
+interface SqlTypedTimestampDialect : SqlDialect {
+    fun timestampParameter(columnKind: SqlColumnKind?): String
+}
+
 object MysqlDialect : SqlDialect {
     override val id = "mysql"
     override fun quoteIdentifier(identifier: String) = quote(identifier, '`')
