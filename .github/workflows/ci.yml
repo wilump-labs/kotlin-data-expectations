@@ -18,6 +18,8 @@ jobs:
       - run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
   mysql-conformance:
     runs-on: ubuntu-latest
+    env:
+      JAVA_TOOL_OPTIONS: -Dapi.version=1.44
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -26,6 +28,19 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew :expectations-mysql:integrationTest
+  trino-iceberg-conformance:
+    name: Trino 477 / Iceberg REST 1.10.0 / SeaweedFS 4.05
+    runs-on: ubuntu-latest
+    env:
+      JAVA_TOOL_OPTIONS: -Dapi.version=1.44
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew :expectations-trino:integrationTest
   demo-package:
     runs-on: ubuntu-latest
     steps:

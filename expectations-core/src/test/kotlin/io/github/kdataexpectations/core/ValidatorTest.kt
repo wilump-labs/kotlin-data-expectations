@@ -2,6 +2,7 @@ package io.github.kdataexpectations.core
 
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.time.Duration
 import java.time.Instant
 import kotlin.test.*
 
@@ -23,15 +24,32 @@ class ValidatorTest {
             RuleSpec("pass", "fake", mapOf("violations" to 1L), maxFailures = 1),
             RuleSpec("warning", "fake", mapOf("violations" to 2L), severity = Severity.WARNING),
             RuleSpec("partial", "fake", mapOf("skipped" to 2L)),
-            RuleSpec("fail", "fake", mapOf("violations" to 2L), maxFailureRatio = BigDecimal("0.1")),
+            RuleSpec("fail", "fake", mapOf("violations" to 2L), nullPolicy = NullPolicy.FAIL,
+                maxFailureRatio = BigDecimal("0.1")),
+            RuleSpec("no-data", "fake", mapOf("skipped" to 1L), noDataPolicy = NoDataPolicy.FAIL),
         )
-        val report = validator(adapter, rules).validate(ValidationRequest("suite"))
-        assertEquals(listOf(ValidationStatus.PASS, ValidationStatus.WARN, ValidationStatus.SKIPPED, ValidationStatus.FAIL),
-            report.results.map { it.status })
+        val report = validator(adapter, rules).validate(ValidationRequest("suite", runId = "status-contract"))
+        assertEquals(listOf(ValidationStatus.PASS, ValidationStatus.WARN, ValidationStatus.SKIPPED,
+            ValidationStatus.FAIL, ValidationStatus.FAIL), report.results.map { it.status })
+        assertEquals("status-contract", report.runId)
+        assertEquals("suite", report.suiteId)
+        assertEquals("hash", report.configHash)
+        assertEquals(1L, report.results[0].expected["maxFailures"])
+        assertEquals(0L, report.results[1].expected["maxFailures"])
+        assertEquals("skip", report.results[2].expected["noDataPolicy"])
+        assertEquals("fail", report.results[3].expected["nullPolicy"])
+        assertEquals(BigDecimal("0.1"), report.results[3].expected["maxFailureRatio"])
+        assertFalse("maxFailures" in report.results[3].expected)
+        assertEquals("fail", report.results[4].expected["noDataPolicy"])
+        assertTrue(report.results.all { !it.reason.isNullOrBlank() })
         assertEquals(ValidationStatus.FAIL, report.status)
-        assertEquals(4, adapter.handlesClosed)
+        assertEquals(5, adapter.handlesClosed)
         assertTrue(adapter.closed)
         assertFailsWith<ValidationFailedException> { report.requireSuccessful() }
+        val warningAndSkipped = report.copy(results = report.results.take(3))
+        assertSame(warningAndSkipped, warningAndSkipped.requireSuccessful(allowWarnings = true, allowSkipped = true))
+        assertFailsWith<ValidationFailedException> { warningAndSkipped.requireSuccessful(allowSkipped = false) }
+        assertFailsWith<ValidationFailedException> { warningAndSkipped.requireSuccessful(allowWarnings = false, allowSkipped = true) }
     }
 
     @Test
@@ -80,6 +98,35 @@ class ValidatorTest {
         assertEquals("old", report.configHash)
         assertEquals(ValidationStatus.PASS, report.results.single().status)
         assertTrue(report.configStale)
+    }
+
+    @Test
+    fun `expired suite budget preserves the failure that made the context unusable`() {
+        val adapter = FakeAdapter { budget ->
+            Thread.sleep(budget.remainingMillis + 10)
+            throw ValidationException("CANCEL_UNCONFIRMED", "Query termination could not be confirmed")
+        }
+        val report = validator(adapter, listOf(RuleSpec("first", "fake"), RuleSpec("second", "fake")))
+            .validate(ValidationRequest("suite", budget = RunBudget(timeout = Duration.ofSeconds(1))))
+        assertEquals(ValidationStatus.ERROR, report.status)
+        assertEquals(listOf("CANCEL_UNCONFIRMED", "NOT_EXECUTED"), report.results.map { it.code })
+        assertEquals("CANCEL_UNCONFIRMED", report.executionErrorCode)
+        assertEquals(report.results.first().reason, report.executionError)
+        assertEquals(1, adapter.handlesClosed)
+        assertTrue(adapter.closed)
+    }
+
+    @Test
+    fun `slow cooperative cleanup reports an expired suite budget`() {
+        val adapter = FakeAdapter(beforeClose = { request ->
+            Thread.sleep(request.budget.timeout.toMillis() + 10)
+        })
+        val report = validator(adapter, listOf(RuleSpec("r", "fake")))
+            .validate(ValidationRequest("suite", budget = RunBudget(timeout = Duration.ofSeconds(1))))
+        assertEquals(ValidationStatus.PASS, report.results.single().status)
+        assertEquals(ValidationStatus.ERROR, report.status)
+        assertEquals("TIMEOUT", report.executionErrorCode)
+        assertTrue(adapter.closed)
     }
 
     @Test
@@ -152,7 +199,10 @@ class ValidatorTest {
         StaticConfigSource(ConfigSnapshot(listOf(SuiteSpec("suite", "fake",
             DatasetRef.Relation(RelationRef("t")), rules)), "hash")))
 
-    private class FakeAdapter : DataPlatformAdapter {
+    private class FakeAdapter(
+        private val beforeClose: (ExecutionRequest) -> Unit = {},
+        private val beforeOutcome: (RemainingBudget) -> Unit = {},
+    ) : DataPlatformAdapter {
         override val descriptor = AdapterDescriptor("fake", "1")
         var opened = false
         var closed = false
@@ -169,14 +219,19 @@ class ValidatorTest {
                 override fun start(query: CompiledPlan, budget: RemainingBudget): ExecutionHandle =
                     object : ExecutionHandle {
                         override val executionId = "fake"
-                        override fun awaitOutcome(budget: RemainingBudget) =
-                            QueryResult(listOf(mapOf("violations" to query.bindings[0].value,
+                        override fun awaitOutcome(budget: RemainingBudget): QueryResult {
+                            beforeOutcome(budget)
+                            return QueryResult(listOf(mapOf("violations" to query.bindings[0].value,
                                 "skipped" to query.bindings[1].value)), listOf("violations", "skipped"))
+                        }
                         override fun requestCancel() = true
                         override fun terminalStatus() = TerminalStatus.SUCCEEDED
                         override fun close() { handlesClosed++ }
                     }
-                override fun close() { closed = true }
+                override fun close() {
+                    beforeClose(request)
+                    closed = true
+                }
             }
         }
     }

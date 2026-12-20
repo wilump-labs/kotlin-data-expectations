@@ -25,6 +25,19 @@ public final class io/github/kdataexpectations/core/BoundValue {
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class io/github/kdataexpectations/core/CompiledBatch {
+	public fun <init> (Lio/github/kdataexpectations/core/CompiledPlan;Ljava/util/List;)V
+	public final fun component1 ()Lio/github/kdataexpectations/core/CompiledPlan;
+	public final fun component2 ()Ljava/util/List;
+	public final fun copy (Lio/github/kdataexpectations/core/CompiledPlan;Ljava/util/List;)Lio/github/kdataexpectations/core/CompiledBatch;
+	public static synthetic fun copy$default (Lio/github/kdataexpectations/core/CompiledBatch;Lio/github/kdataexpectations/core/CompiledPlan;Ljava/util/List;ILjava/lang/Object;)Lio/github/kdataexpectations/core/CompiledBatch;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getQuery ()Lio/github/kdataexpectations/core/CompiledPlan;
+	public final fun getResultColumns ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class io/github/kdataexpectations/core/CompiledPlan {
 	public fun <init> (Ljava/lang/String;Ljava/util/List;Lio/github/kdataexpectations/core/ResultShape;Z)V
 	public synthetic fun <init> (Ljava/lang/String;Ljava/util/List;Lio/github/kdataexpectations/core/ResultShape;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
@@ -496,6 +509,32 @@ public final class io/github/kdataexpectations/core/Severity : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lio/github/kdataexpectations/core/Severity;
 	public static fun values ()[Lio/github/kdataexpectations/core/Severity;
+}
+
+public abstract interface class io/github/kdataexpectations/core/SnapshotBatchRuleProvider : io/github/kdataexpectations/core/RuleProvider {
+	public abstract fun batchOperation (Lio/github/kdataexpectations/core/RuleSpec;Lio/github/kdataexpectations/core/ExecutionRequest;)Lio/github/kdataexpectations/core/PlanOperation;
+}
+
+public final class io/github/kdataexpectations/core/SnapshotBatchRuleProvider$DefaultImpls {
+	public static fun evaluateOperations (Lio/github/kdataexpectations/core/SnapshotBatchRuleProvider;Lio/github/kdataexpectations/core/RuleSpec;Ljava/util/List;)Lio/github/kdataexpectations/core/RuleOutcome;
+	public static fun plan (Lio/github/kdataexpectations/core/SnapshotBatchRuleProvider;Lio/github/kdataexpectations/core/RuleSpec;Lio/github/kdataexpectations/core/ExecutionRequest;)Lio/github/kdataexpectations/core/PlanOperation;
+	public static fun planOperations (Lio/github/kdataexpectations/core/SnapshotBatchRuleProvider;Lio/github/kdataexpectations/core/RuleSpec;Lio/github/kdataexpectations/core/ExecutionRequest;)Ljava/util/List;
+	public static fun validateForSuite (Lio/github/kdataexpectations/core/SnapshotBatchRuleProvider;Lio/github/kdataexpectations/core/RuleSpec;Lio/github/kdataexpectations/core/SuiteSpec;)V
+}
+
+public abstract interface class io/github/kdataexpectations/core/SnapshotBatchRunContext : io/github/kdataexpectations/core/RunContext {
+	public static final field Companion Lio/github/kdataexpectations/core/SnapshotBatchRunContext$Companion;
+	public static final field MAX_OPERATIONS I
+	public abstract fun compileBatch (Ljava/util/List;)Lio/github/kdataexpectations/core/CompiledBatch;
+}
+
+public final class io/github/kdataexpectations/core/SnapshotBatchRunContext$Companion {
+	public static final field MAX_OPERATIONS I
+}
+
+public final class io/github/kdataexpectations/core/SnapshotBatchRunContext$DefaultImpls {
+	public static fun getBudgetEvidence (Lio/github/kdataexpectations/core/SnapshotBatchRunContext;)Ljava/lang/String;
+	public static fun getPlatformVersion (Lio/github/kdataexpectations/core/SnapshotBatchRunContext;)Ljava/lang/String;
 }
 
 public final class io/github/kdataexpectations/core/StaticConfigSource : io/github/kdataexpectations/core/ConfigSource {

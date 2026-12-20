@@ -49,6 +49,7 @@ public final class io/github/kdataexpectations/sql/SqlCompiler {
 	public fun <init> (Lio/github/kdataexpectations/sql/SqlDialect;)V
 	public final fun compile (Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;)Lio/github/kdataexpectations/core/CompiledPlan;
 	public static synthetic fun compile$default (Lio/github/kdataexpectations/sql/SqlCompiler;Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;ILjava/lang/Object;)Lio/github/kdataexpectations/core/CompiledPlan;
+	public final fun compileBatch (Ljava/util/List;Ljava/util/Map;)Lio/github/kdataexpectations/core/CompiledBatch;
 }
 
 public abstract interface class io/github/kdataexpectations/sql/SqlDialect {
@@ -63,5 +64,13 @@ public abstract interface class io/github/kdataexpectations/sql/SqlDialect {
 
 public final class io/github/kdataexpectations/sql/SqlDialect$DefaultImpls {
 	public static fun relation (Lio/github/kdataexpectations/sql/SqlDialect;Lio/github/kdataexpectations/core/RelationRef;)Ljava/lang/String;
+}
+
+public abstract interface class io/github/kdataexpectations/sql/SqlTypedTimestampDialect : io/github/kdataexpectations/sql/SqlDialect {
+	public abstract fun timestampParameter (Lio/github/kdataexpectations/sql/SqlColumnKind;)Ljava/lang/String;
+}
+
+public final class io/github/kdataexpectations/sql/SqlTypedTimestampDialect$DefaultImpls {
+	public static fun relation (Lio/github/kdataexpectations/sql/SqlTypedTimestampDialect;Lio/github/kdataexpectations/core/RelationRef;)Ljava/lang/String;
 }
 

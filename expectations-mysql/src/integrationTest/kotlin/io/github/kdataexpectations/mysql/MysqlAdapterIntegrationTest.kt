@@ -3,6 +3,8 @@ package io.github.kdataexpectations.mysql
 import io.github.kdataexpectations.core.*
 import io.github.kdataexpectations.testkit.Conformance
 import io.github.kdataexpectations.testkit.FixtureDataSource
+import io.github.kdataexpectations.testkit.MetricBatching
+import io.github.kdataexpectations.testkit.TemporalConformance
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.testcontainers.containers.MySQLContainer
@@ -34,6 +36,7 @@ class MysqlAdapterIntegrationTest {
                 Conformance.verifyStandard(adapter, "expectations")
                 Conformance.verifyTimeSeries(adapter, "expectations")
                 Conformance.verifyBuckets(adapter, "expectations")
+                TemporalConformance.verify(adapter, writer, "expectations", mysql = true)
                 Conformance.verifyNative(adapter, "expectations", "mysql")
                 Conformance.verifyCustomProvider(adapter, MysqlAdapter(reader), "expectations", "mysql")
                 Conformance.verifyAliasAndPrecision(adapter, writer, "expectations", mysql = true)
@@ -46,7 +49,10 @@ class MysqlAdapterIntegrationTest {
                 Conformance.verifyRuleMatrix(adapter, writer, "expectations", mysql = true)
                 Conformance.verifyExecutionBoundary(adapter, "expectations")
                 Conformance.verifyPerformance(adapter, writer, "expectations", mysql = true)
+                MetricBatching.verify(adapter, writer, "expectations")
                 Conformance.verifyDeadline(adapter, "expectations", "mysql")
+                verifyConnectionLoss(reader, writer)
+                verifyCancellation(reader, writer)
                 assertFailsWith<SQLException> {
                     reader.connection.use { connection ->
                         connection.createStatement().use { it.executeUpdate("DELETE FROM measurements") }

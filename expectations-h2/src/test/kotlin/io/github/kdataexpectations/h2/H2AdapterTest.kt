@@ -3,6 +3,8 @@ package io.github.kdataexpectations.h2
 import io.github.kdataexpectations.core.*
 import io.github.kdataexpectations.testkit.Conformance
 import io.github.kdataexpectations.testkit.FixtureDataSource
+import io.github.kdataexpectations.testkit.MetricBatching
+import io.github.kdataexpectations.testkit.TemporalConformance
 import io.github.kdataexpectations.core.*
 import java.util.UUID
 import org.junit.jupiter.api.Test
@@ -26,6 +28,7 @@ class H2AdapterTest {
                 Conformance.verifyStandard(adapter, "public")
                 Conformance.verifyTimeSeries(adapter, "public")
                 Conformance.verifyBuckets(adapter, "public")
+                TemporalConformance.verify(adapter, writer, "public", mysql = false)
                 Conformance.verifyNative(adapter, "public", "h2")
                 Conformance.verifyCustomProvider(adapter, H2Adapter(reader), "public", "h2")
                 Conformance.verifyAliasAndPrecision(adapter, writer, "public", mysql = false)
@@ -37,7 +40,15 @@ class H2AdapterTest {
                 Conformance.verifyRuleMatrix(adapter, writer, "public", mysql = false)
                 Conformance.verifyExecutionBoundary(adapter, "public")
                 Conformance.verifyPerformance(adapter, writer, "public", mysql = false)
-                Conformance.verifyDeadline(adapter, "public", "h2")
+                MetricBatching.verify(adapter, writer, "public")
+                var timedOutSessionClosed = false
+                val deadlineAdapter = H2Adapter(reader, allowNativeSql = true, discardConnection = { connection ->
+                    // FixtureDataSource supplies bare DriverManager connections.
+                    connection.close()
+                    timedOutSessionClosed = connection.isClosed
+                })
+                Conformance.verifyDeadline(deadlineAdapter, "public", "h2")
+                check(timedOutSessionClosed) { "The timed-out H2 validation must dispose its physical connection" }
                 val linkedUrl = "jdbc:h2:mem:external_${UUID.randomUUID()};DATABASE_TO_LOWER=TRUE"
                 FixtureDataSource(linkedUrl, "sa", "").connection.use { external ->
                     external.createStatement().use { it.executeUpdate("CREATE TABLE source_rows(id INT)") }

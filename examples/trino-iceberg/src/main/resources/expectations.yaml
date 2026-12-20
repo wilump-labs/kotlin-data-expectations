@@ -1,0 +1,68 @@
+schemaVersion: 1
+suites:
+  - id: snapshot-observations
+    dataSource: iceberg-demo
+    consistency: snapshot
+    dataset:
+      relation: {catalog: iceberg, schema: trino_iceberg_demo, name: observations}
+    parameters:
+      windowStart: {type: instant}
+      windowEnd: {type: instant}
+    scope:
+      timestampColumn: observed_at
+      from: {parameter: windowStart}
+      toExclusive: {parameter: windowEnd}
+      zone: UTC
+    checks:
+      - id: row-count
+        type: row_count_between
+        min: 1
+        max: 1
+      - id: freshness
+        type: freshness
+        column: observed_at
+        maxAge: PT1H
+      - id: amount-range
+        type: values_between
+        column: metric_value
+        min: 0
+        max: 125
+      - id: rolling-change
+        type: rolling_mean_deviation
+        column: metric_value
+        partitionBy: [series_id]
+        orderBy: [observed_at]
+        previousRows: 3
+        thresholdPercent: 20
+  - id: statement-observations
+    dataSource: iceberg-demo
+    consistency: statement
+    dataset:
+      query:
+        platform: trino
+        sql: |
+          SELECT series_id, metric_value FROM iceberg.trino_iceberg_demo.observations
+          WHERE observed_at >= CAST(? AS TIMESTAMP(6) WITH TIME ZONE)
+            AND observed_at < CAST(? AS TIMESTAMP(6) WITH TIME ZONE)
+        bind: [windowStart, windowEnd]
+    parameters:
+      windowStart: {type: instant}
+      windowEnd: {type: instant}
+    checks:
+      - id: query-row-count
+        type: row_count_between
+        min: 1
+        max: 1
+      - id: unexpected-value
+        type: unexpected_rows
+        platform: trino
+        effectiveTarget: iceberg.trino_iceberg_demo.observations
+        scopeApplication: custom
+        sql: |
+          SELECT series_id, metric_value FROM iceberg.trino_iceberg_demo.observations
+          WHERE observed_at >= CAST(? AS TIMESTAMP(6) WITH TIME ZONE)
+            AND observed_at < CAST(? AS TIMESTAMP(6) WITH TIME ZONE)
+            AND metric_value > DECIMAL '125.0000'
+        bind: [windowStart, windowEnd]
+        sampleLimit: 1
+        sampleColumns: [series_id, metric_value]

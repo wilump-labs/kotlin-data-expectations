@@ -7,6 +7,8 @@ import org.junit.jupiter.api.io.TempDir
 import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -190,7 +192,9 @@ class YamlConfigTest {
         try {
             val first = executor.submit<ValidationReport> { validator.validate(ValidationRequest("suite")) }
             assertTrue(entered.await(5, TimeUnit.SECONDS))
-            Files.writeString(file, oldText.replace("max: 1", "max: 2"))
+            val nextVersion = directory.resolve("active-run.next.yaml")
+            Files.writeString(nextVersion, oldText.replace("max: 1", "max: 2"))
+            Files.move(nextVersion, file, ATOMIC_MOVE, REPLACE_EXISTING)
             val second = executor.submit<ValidationReport> { validator.validate(ValidationRequest("suite")) }
                 .get(5, TimeUnit.SECONDS)
             release.countDown()
