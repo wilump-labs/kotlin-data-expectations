@@ -16,6 +16,10 @@ class SqlCompiler(private val dialect: SqlDialect) {
     fun compile(op: PlanOperation, columnTypes: Map<String, SqlColumnKind> = emptyMap()): CompiledPlan =
         Compilation(dialect, op, columnTypes).compile()
 
+    /** Supplies the column labels whose SQL types use integral arithmetic. */
+    fun compile(op: PlanOperation, columnTypes: Map<String, SqlColumnKind>, integralColumns: Set<String>): CompiledPlan =
+        Compilation(dialect, op, columnTypes, integralColumns).compile()
+
     fun compileBatch(operations: List<PlanOperation>, columnTypes: Map<String, SqlColumnKind>): CompiledBatch? {
         if (operations.size !in 2..SnapshotBatchRunContext.MAX_OPERATIONS) return null
         val first = operations.first()
@@ -34,6 +38,7 @@ private class Compilation(
     private val dialect: SqlDialect,
     op: PlanOperation,
     private val columnTypes: Map<String, SqlColumnKind>,
+    private val integralColumns: Set<String> = emptySet(),
 ) {
     private val rule = op.rule
     private val request = op.request
@@ -592,7 +597,8 @@ private class Compilation(
     private fun rolling(): String {
         val previous = options.integer("previousRows", 1, 100_000)
         val minimum = options.integer("minBaselineSamples", 1, previous, previous)
-        val column = q(options.identifier("column"))
+        val amountColumn = options.identifier("column")
+        val column = q(amountColumn)
         val partitions = options.identifiers("partitionBy", required = false)
         val ordering = options.identifiers("orderBy")
         val partition = if (partitions.isEmpty()) "" else "PARTITION BY ${partitions.joinToString(", ") { groupKey(it) }} "
@@ -616,6 +622,7 @@ private class Compilation(
         val target = request.scope?.let(::scopePredicate) ?: "1 = 1"
         val delta = "(dq_value * dq_samples - dq_baseline)"
         val verdict = anomalyVerdict(delta, "dq_baseline", "dq_value", "1")
+        val deviation = observedDeviation(delta, "dq_baseline", amountColumn in integralColumns)
         val ifNull = if (nullFails) "'VIOLATION'" else "'IGNORED'"
         return """
             $prefix$history,
@@ -645,7 +652,7 @@ private class Compilation(
                 ${sum("dq_state = 'VIOLATION'")} AS dq_violations,
                 CASE WHEN ${sum("dq_targeted = 1 AND dq_state <> 'IGNORED'")} = 0 THEN 1 ELSE 0 END AS dq_no_data,
                 MAX(CASE WHEN dq_targeted = 1 AND dq_samples >= $minimum
-                    THEN 100 * ABS($delta) / NULLIF(ABS(dq_baseline), 0) ELSE NULL END) AS dq_max_deviation_percent
+                    THEN $deviation ELSE NULL END) AS dq_max_deviation_percent
             FROM ${cte("flags")}
         """.trimIndent()
     }
@@ -679,6 +686,7 @@ private class Compilation(
         val delta = "(dq_current * dq_previous_n - dq_previous * dq_current_n)"
         val baseline = "(dq_previous * dq_current_n)"
         val verdict = anomalyVerdict(delta, baseline, "dq_current", "dq_current_n")
+        val deviation = observedDeviation(delta, baseline, aggregate == "count" || inputColumn in integralColumns)
         return """
             $prefix,
             ${cte("periods")} AS (
@@ -712,9 +720,20 @@ private class Compilation(
                 ${sum("dq_current_rows = 0 AND dq_previous_rows > 0")} AS dq_missing_current,
                 CASE WHEN ${sum("dq_current_rows > 0 OR dq_previous_rows > 0")} = 0 THEN 1 ELSE 0 END AS dq_no_data,
                 MAX(CASE WHEN dq_current_rows > 0 AND dq_previous_rows > 0
-                    THEN 100 * ABS($delta) / NULLIF(ABS($baseline), 0) ELSE NULL END) AS dq_max_deviation_percent
+                    THEN $deviation ELSE NULL END) AS dq_max_deviation_percent
             FROM ${cte("flags")}
         """.trimIndent()
+    }
+
+    private fun observedDeviation(delta: String, baseline: String, integral: Boolean): String {
+        val percentage = when {
+            dialect.id == "h2" -> "CAST(100 AS DECIMAL(3,0))"
+            // A scaled numerator gives Trino a fractional quotient for integral inputs.
+            // DECIMAL inputs keep their native scale and integer headroom.
+            dialect.id == "trino" && integral -> "CAST(100 AS DECIMAL(15,12))"
+            else -> "100"
+        }
+        return "$percentage * ABS($delta) / NULLIF(ABS($baseline), 0)"
     }
 
     /**

@@ -287,6 +287,8 @@ MySQL과 H2의 snapshot 실행에서는 같은 테이블과 scope에 연속해�
 
 scope 이전 자료를 baseline에 활용하지만, scope 안의 행만 평가한다. 24개 **행**을 선택하는 규칙이므로 24시간을 의미하지 않는다. 직전 평균 100, 현재 값 120, thresholdPercent 20이면 정확히 임계치에 걸려 위반이다. 상대 변화를 `100 × (현재 값 − baseline) / |baseline|`로 해석하며 `both`는 절댓값, `above`는 상승, `below`는 하락을 검사한다.
 
+`maxDeviationPercent`는 보고용 관측값이다. Trino에서 정수형 컬럼과 `COUNT`의 변화율은 소수점 12자리까지 표시한다. DECIMAL 연산의 관측값은 엔진의 나눗셈 scale을 따르므로 scale 0에서는 정수 퍼센트로 반올림될 수 있다. 임계치 판정은 비율을 곱셈으로 비교한다.
+
 ### Previous period
 
 ```yaml

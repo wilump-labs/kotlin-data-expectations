@@ -118,7 +118,7 @@ class TrinoAdapter(
                 metadata.currentSnapshot(dataset.relation)
             } else null
             val queryDialect = TrinoDialect(snapshot)
-            val columnTypes = metadata.describe(request, queryDialect)
+            val columns = metadata.describe(request, queryDialect)
             val version = connection.metaData.databaseProductVersion
             timeout()
             val consistency = ConsistencyEvidence(request.suite.consistency, if (snapshot == null) {
@@ -131,7 +131,7 @@ class TrinoAdapter(
                 if (scanThreshold != null) append(" Coordinator physical-scan termination threshold: $scanThreshold bytes.")
                 if (terminalObserver == null) append(" A server-side cancellation observer was not configured.")
             }
-            return TrinoRunContext(connection, SqlCompiler(queryDialect), columnTypes, version, consistency,
+            return TrinoRunContext(connection, SqlCompiler(queryDialect), columns, version, consistency,
                 budgetEvidence, queryObserver, terminalObserver, scanThreshold,
                 validateOperation = { validateOperation(request, it) },
                 probeExactDecimalFactors = metadata::hasExactDecimalFactors,
@@ -227,7 +227,7 @@ class TrinoAdapter(
 private class TrinoRunContext(
     private val connection: Connection,
     private val compiler: SqlCompiler,
-    private val columnTypes: Map<String, SqlColumnKind>,
+    private val columns: TrinoColumns,
     override val platformVersion: String?,
     override val consistency: ConsistencyEvidence,
     override val budgetEvidence: String,
@@ -251,7 +251,7 @@ private class TrinoRunContext(
         if (operation.native == null && requiresExactDecimalFactors(operation.rule)) {
             requireExactDecimalFactors()
         }
-        return compiler.compile(operation, columnTypes).also { issued[it] = true }
+        return compiler.compile(operation, columns.types, columns.integral).also { issued[it] = true }
     }
 
     @Synchronized
@@ -323,6 +323,8 @@ private class TrinoRunContext(
     }
 }
 
+private data class TrinoColumns(val types: Map<String, SqlColumnKind>, val integral: Set<String>)
+
 private class TrinoMetadata(private val connection: Connection, private val timeout: () -> Int) {
     fun currentSnapshot(relation: RelationRef): Long {
         val dialect = TrinoDialect()
@@ -371,7 +373,7 @@ private class TrinoMetadata(private val connection: Connection, private val time
         """.trimIndent(),
     ) { rows -> rows.next() && rows.getBoolean(1) }
 
-    fun describe(request: ExecutionRequest, dialect: TrinoDialect): Map<String, SqlColumnKind> {
+    fun describe(request: ExecutionRequest, dialect: TrinoDialect): TrinoColumns {
         val (source, bindings) = when (val target = request.suite.dataset) {
             is DatasetRef.Relation -> dialect.relation(target.relation) to emptyList()
             is DatasetRef.Query -> "(${target.sql}) AS dq_source" to target.bind.map { name ->
@@ -382,16 +384,20 @@ private class TrinoMetadata(private val connection: Connection, private val time
             val metadata = rows.metaData
             val count = metadata.columnCount
             if (count !in 1..256) throw ValidationException("INVALID_RESULT", "Unexpected number of Trino dataset columns")
-            buildMap {
+            val integral = mutableSetOf<String>()
+            val types = buildMap<String, SqlColumnKind> {
                 for (index in 1..count) {
                     timeout()
                     val label = metadata.getColumnLabel(index)
                     if (label.isBlank() || keys.any { it.equals(label, ignoreCase = true) }) {
                         throw ValidationException("INVALID_RESULT", "Trino dataset columns must have nonempty unique labels")
                     }
-                    put(label, kind(metadata, index))
+                    val jdbcType = metadata.getColumnType(index)
+                    if (jdbcType in INTEGRAL_TYPES) integral.add(label)
+                    put(label, kind(metadata, index, jdbcType))
                 }
             }
+            TrinoColumns(types, integral)
         }
     }
 
@@ -412,9 +418,9 @@ private class TrinoMetadata(private val connection: Connection, private val time
         }.also { timeout() }
     }
 
-    private fun kind(metadata: ResultSetMetaData, index: Int): SqlColumnKind = when (metadata.getColumnType(index)) {
+    private fun kind(metadata: ResultSetMetaData, index: Int, jdbcType: Int): SqlColumnKind = when (jdbcType) {
         Types.VARCHAR -> SqlColumnKind.TEXT
-        Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> SqlColumnKind.EXACT_NUMBER
+        in INTEGRAL_TYPES -> SqlColumnKind.EXACT_NUMBER
         Types.DECIMAL -> {
             val scale = metadata.getScale(index)
             val precision = metadata.getPrecision(index)
@@ -428,7 +434,7 @@ private class TrinoMetadata(private val connection: Connection, private val time
             // The pinned driver reports JDBC scale 0 for every timestamp. Its type name retains precision.
             val precision = trinoTemporalPrecision(metadata.getColumnTypeName(index))
             if (precision == null || precision !in 0..6) SqlColumnKind.OTHER
-            else if (metadata.getColumnType(index) == Types.TIMESTAMP) SqlColumnKind.LOCAL_DATE_TIME
+            else if (jdbcType == Types.TIMESTAMP) SqlColumnKind.LOCAL_DATE_TIME
             else SqlColumnKind.TIMESTAMP
         }
         else -> SqlColumnKind.OTHER
@@ -444,6 +450,7 @@ private class TrinoMetadata(private val connection: Connection, private val time
     }
 
     private companion object {
+        val INTEGRAL_TYPES = setOf(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT)
         val DATA_SIZE = Regex("(\\d+(?:\\.\\d+)?)[ ]*([A-Za-z]+)")
         val SIZE_UNITS = listOf("B", "KB", "MB", "GB", "TB", "PB")
     }

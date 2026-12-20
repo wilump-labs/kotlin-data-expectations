@@ -48,6 +48,7 @@ public final class io/github/kdataexpectations/sql/SqlColumnKind : java/lang/Enu
 public final class io/github/kdataexpectations/sql/SqlCompiler {
 	public fun <init> (Lio/github/kdataexpectations/sql/SqlDialect;)V
 	public final fun compile (Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;)Lio/github/kdataexpectations/core/CompiledPlan;
+	public final fun compile (Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;Ljava/util/Set;)Lio/github/kdataexpectations/core/CompiledPlan;
 	public static synthetic fun compile$default (Lio/github/kdataexpectations/sql/SqlCompiler;Lio/github/kdataexpectations/core/PlanOperation;Ljava/util/Map;ILjava/lang/Object;)Lio/github/kdataexpectations/core/CompiledPlan;
 	public final fun compileBatch (Ljava/util/List;Ljava/util/Map;)Lio/github/kdataexpectations/core/CompiledBatch;
 }

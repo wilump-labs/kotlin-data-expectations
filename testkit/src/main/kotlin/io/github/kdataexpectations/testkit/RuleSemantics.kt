@@ -26,6 +26,42 @@ private fun RuleResult.expectNumber(name: String, expected: String) {
     check(value?.compareTo(BigDecimal(expected)) == 0) { "$id expected $name=$expected: $this" }
 }
 
+fun verifyFractionalDeviations(adapter: DataPlatformAdapter, writer: DataSource, schema: String, catalog: String? = null) {
+    writer.connection.use { connection ->
+        connection.createStatement().use { statement ->
+            statement.executeUpdate("CREATE TABLE deviation_readings (observed_at TIMESTAMP(6), amount BIGINT, wide_amount DECIMAL(38,9))")
+            statement.executeUpdate(
+                """INSERT INTO deviation_readings VALUES
+                    (TIMESTAMP '2025-01-01 00:00:00', 200, 1),
+                    (TIMESTAMP '2025-01-01 01:00:00', 201, 1000000000000000000)
+                """.trimIndent(),
+            )
+            statement.executeUpdate("CREATE TABLE deviation_counts (observed_at TIMESTAMP(6))")
+            val rows = List(200) { "(TIMESTAMP '2025-01-01 00:00:00')" } +
+                List(201) { "(TIMESTAMP '2025-01-01 01:00:00')" }
+            statement.executeUpdate("INSERT INTO deviation_counts VALUES ${rows.joinToString()}")
+        }
+    }
+    val threshold = BigDecimal("0.4")
+    val rolling = spec("rolling", "rolling_mean_deviation", "column" to "amount", "orderBy" to listOf("observed_at"),
+        "previousRows" to 1, "thresholdPercent" to threshold)
+    val wideRolling = rolling.copy(id = "wide-rolling", options = rolling.options + ("column" to "wide_amount"))
+    val period = spec("period", "previous_period_change", "aggregate" to "count", "thresholdPercent" to threshold)
+    val window = mapOf("from" to time(1), "until" to time(2))
+    fun report(table: String, rules: List<RuleSpec>) = validate(adapter, SuiteSpec(
+        "fractional-deviation", "fixture", DatasetRef.Relation(RelationRef(table, schema, catalog)),
+        rules, timeScope, timeParameters,
+    ), window)
+
+    val readings = report("deviation_readings", listOf(rolling, wideRolling))
+    expect(readings, mapOf("rolling" to Expected(FAIL, 1), "wide-rolling" to Expected(FAIL, 1)))
+    readings.rule("rolling").expectNumber("maxDeviationPercent", "0.5")
+    readings.rule("wide-rolling").expectNumber("maxDeviationPercent", "99999999999999999900")
+    val counts = report("deviation_counts", listOf(period))
+    expect(counts, mapOf("period" to Expected(FAIL, 1)))
+    counts.rule("period").expectNumber("maxDeviationPercent", "0.5")
+}
+
 internal fun verifyRowAndAggregateContracts(adapter: DataPlatformAdapter, writer: DataSource, schema: String, mysql: Boolean) {
     val engine = if (mysql) " ENGINE=InnoDB" else ""
     val labelType = if (mysql) "VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci" else "VARCHAR(32)"

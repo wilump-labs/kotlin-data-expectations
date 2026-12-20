@@ -17,6 +17,7 @@ import io.github.kdataexpectations.core.ValidationStatus.ERROR
 import io.github.kdataexpectations.core.ValidationStatus.FAIL
 import io.github.kdataexpectations.core.ValidationStatus.PASS
 import io.github.kdataexpectations.testkit.Conformance
+import io.github.kdataexpectations.testkit.verifyFractionalDeviations
 import java.math.BigDecimal
 import java.net.URI
 import java.net.http.HttpClient
@@ -64,6 +65,13 @@ class TrinoIcebergIntegrationTest {
     @Test
     fun `timed out and cancelled queries reach a confirmed server terminal state`() {
         TrinoExecutionConformance.verifyCancellation(fixture)
+    }
+
+    @Test
+    fun `integer anomaly reports retain fractional deviation`() {
+        val schema = fixture.createSchema()
+        val writer = fixture.dataSource(TrinoIcebergFixture.WRITER_USER, schema)
+        verifyFractionalDeviations(TrinoAdapter(fixture.reader), writer, schema, "iceberg")
     }
 
     @Test

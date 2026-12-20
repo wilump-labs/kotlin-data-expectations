@@ -5,6 +5,7 @@ import io.github.kdataexpectations.testkit.Conformance
 import io.github.kdataexpectations.testkit.FixtureDataSource
 import io.github.kdataexpectations.testkit.MetricBatching
 import io.github.kdataexpectations.testkit.TemporalConformance
+import io.github.kdataexpectations.testkit.verifyFractionalDeviations
 import io.github.kdataexpectations.core.*
 import java.util.UUID
 import org.junit.jupiter.api.Test
@@ -12,6 +13,15 @@ import kotlin.test.assertFailsWith
 import java.sql.SQLException
 
 class H2AdapterTest {
+    @Test
+    fun `integer anomaly reports retain fractional deviation`() {
+        val url = "jdbc:h2:mem:deviation_${UUID.randomUUID()};DATABASE_TO_LOWER=TRUE"
+        val writer = FixtureDataSource(url, "sa", "")
+        writer.connection.use { _ ->
+            verifyFractionalDeviations(H2Adapter(writer), writer, "public")
+        }
+    }
+
     @Test
     fun `native H2 executes the shared validation contract`() {
         val url = "jdbc:h2:mem:conformance_${UUID.randomUUID()};DATABASE_TO_LOWER=TRUE"
