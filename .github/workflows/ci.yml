@@ -18,10 +18,10 @@ jobs:
       - run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
   mysql-conformance:
     runs-on: ubuntu-latest
-    env:
-      JAVA_TOOL_OPTIONS: -Dapi.version=1.44
     steps:
       - uses: actions/checkout@v4
+      - name: Show Docker API versions
+        run: docker version
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -31,10 +31,10 @@ jobs:
   trino-iceberg-conformance:
     name: Trino 477 / Iceberg REST 1.10.0 / SeaweedFS 4.05
     runs-on: ubuntu-latest
-    env:
-      JAVA_TOOL_OPTIONS: -Dapi.version=1.44
     steps:
       - uses: actions/checkout@v4
+      - name: Show Docker API versions
+        run: docker version
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

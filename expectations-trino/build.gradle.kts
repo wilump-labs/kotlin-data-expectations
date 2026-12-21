@@ -12,7 +12,7 @@ dependencies {
     implementation(project(":expectations-sql"))
     implementation("io.trino:trino-jdbc:477")
     "integrationTestImplementation"(project(":testkit"))
-    "integrationTestImplementation"("org.testcontainers:trino:1.20.6")
+    "integrationTestImplementation"("org.testcontainers:trino:1.21.4")
 }
 
 tasks.register<Test>("integrationTest") {

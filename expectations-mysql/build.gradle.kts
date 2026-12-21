@@ -15,8 +15,8 @@ dependencies {
     testImplementation(project(":testkit"))
     "integrationTestImplementation"(project(":testkit"))
     "integrationTestImplementation"("com.mysql:mysql-connector-j:8.4.0")
-    "integrationTestImplementation"("org.testcontainers:mysql:1.20.6")
-    "integrationTestImplementation"("org.testcontainers:junit-jupiter:1.20.6")
+    "integrationTestImplementation"("org.testcontainers:mysql:1.21.4")
+    "integrationTestImplementation"("org.testcontainers:junit-jupiter:1.21.4")
 }
 
 tasks.register<Test>("integrationTest") {
